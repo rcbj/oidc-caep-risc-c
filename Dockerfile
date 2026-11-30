@@ -13,9 +13,22 @@ COPY src src
 COPY tests tests
 COPY scripts scripts
 COPY demo/main.cpp demo/main.cpp
-RUN cmake -S . -B /tmp/build -DCMAKE_BUILD_TYPE=Release && cmake --build /tmp/build && ctest --test-dir /tmp/build --output-on-failure
+# With the embedded PEP (IYA_OIDC_PEP=ON, the default): every PEP test runs.
+RUN cmake -S . -B /tmp/build -DCMAKE_BUILD_TYPE=Release -DIYA_OIDC_PEP=ON && cmake --build /tmp/build && ctest --test-dir /tmp/build --output-on-failure
 # The installed package, static and shared, consumed through find_package.
 RUN sh tests/package/check.sh iya_oidc iya_oidc IYA_OIDC /tmp/build
+# Without it (IYA_OIDC_PEP=OFF): nothing of iya-pep is fetched or built, the
+# rest of the suite runs, a pep section is refused at load, and the installed
+# package is found and linked without iya_pep.
+RUN cmake -S . -B /tmp/build-nopep -DCMAKE_BUILD_TYPE=Release -DIYA_OIDC_PEP=OFF \
+    && cmake --build /tmp/build-nopep \
+    && test -z "$(find /tmp/build-nopep -name 'libiya_pep*' -o -name 'iya_pep-src' | head -1)" \
+    && ctest --test-dir /tmp/build-nopep --output-on-failure \
+    && cmake --install /tmp/build-nopep --prefix /tmp/pkg-nopep >/dev/null \
+    && test -z "$(find /tmp/pkg-nopep -name 'libiya_pep*' | head -1)" \
+    && cmake -S tests/package -B /tmp/consumer-nopep -DCMAKE_PREFIX_PATH=/tmp/pkg-nopep \
+       -Diya_oidc_EXPECTED_VERSION=$(tr -d '[:space:]' < VERSION) >/dev/null \
+    && cmake --build /tmp/consumer-nopep >/dev/null && /tmp/consumer-nopep/consumer >/dev/null
 
 FROM debian:bookworm AS build
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake pkg-config libssl-dev ca-certificates git && rm -rf /var/lib/apt/lists/*
@@ -26,7 +39,7 @@ COPY include include
 COPY src src
 COPY tests tests
 COPY demo/main.cpp demo/main.cpp
-RUN cmake -S . -B /tmp/build -DCMAKE_BUILD_TYPE=Release && cmake --build /tmp/build --target oidc-caep-risc-demo
+RUN cmake -S . -B /tmp/build -DCMAKE_BUILD_TYPE=Release -DIYA_OIDC_PEP=ON && cmake --build /tmp/build --target oidc-caep-risc-demo
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl curl ca-certificates libssl3 && rm -rf /var/lib/apt/lists/*

@@ -77,15 +77,50 @@ int iya_oidc_userinfo(iya_oidc_rp *rp, const char *access_token, const char *exp
 /* The embedded PEP. A Permit is http_status 200 and permit 1. Everything else
    is 403. A missing pep section is kind "unavailable" and does not fail the
    call. login NULL is no signed-in session. userinfo_json may be NULL.
-   out may be NULL. */
+   out may be NULL.
+
+   obligations_json and advice_json are a Permit's obligations and advice as
+   JSON arrays of {id, type, properties} ("[]" when there are none, and for a
+   Deny or an Unavailable). iya_oidc_decide_access and
+   iya_oidc_decide_session set them, and iya_oidc_decision_free frees them;
+   iya_oidc_decide leaves both NULL. */
 typedef struct iya_oidc_decision {
   char kind[32];
   char why[2048];
   int http_status;
   int permit;
+  char *obligations_json;
+  char *advice_json;
 } iya_oidc_decision;
 int iya_oidc_decide(iya_oidc_rp *rp, const iya_oidc_login *login, const char *action, const char *resource_type,
                     const char *resource_id, const char *userinfo_json, iya_oidc_decision *out, iya_oidc_error *err);
+
+/* What is asked for. action, resource_type and resource_id are AuthZEN's; the
+   *_json members are JSON objects, or NULL (or "") for {}. Anything else is
+   IYA_OIDC_ERR_CONFIG. context_json's application and supported_obligations
+   are the PEP's and are overwritten. */
+typedef struct iya_oidc_access {
+  const char *action;
+  const char *resource_type;
+  const char *resource_id;
+  const char *action_properties_json;
+  const char *resource_properties_json;
+  const char *context_json;
+} iya_oidc_access;
+int iya_oidc_decide_access(iya_oidc_rp *rp, const iya_oidc_login *login, const iya_oidc_access *access,
+                           const char *userinfo_json, iya_oidc_decision *out, iya_oidc_error *err);
+/* For the sign-in kept under session_id in the session token cache. A session
+   that ended (signed out, expired, removed by a CAEP session-revoked) is a
+   Deny ("no signed-in session"), and the PEP is not asked. */
+int iya_oidc_decide_session(iya_oidc_rp *rp, const char *session_id, const iya_oidc_access *access,
+                            const char *userinfo_json, iya_oidc_decision *out, iya_oidc_error *err);
+void iya_oidc_decision_free(iya_oidc_decision *decision);
+/* The PEP's status as a JSON object, {} without a pep section; holds no key and
+   no PEM. Free *json_out with iya_oidc_string_free. */
+int iya_oidc_pep_status(const iya_oidc_rp *rp, char **json_out, iya_oidc_error *err);
+/* 1 when this build has the embedded PEP (CMake IYA_OIDC_PEP=ON, the default).
+   Without it a configuration carrying a pep section is IYA_OIDC_ERR_CONFIG. */
+int iya_oidc_pep_built(void);
 
 char *iya_oidc_end_session_url(iya_oidc_rp *rp, const char *id_token, const char *state);
 
@@ -148,6 +183,33 @@ int iya_oidc_receiver_new(const char *transmitter, iya_oidc_on_end_fn on_end, vo
    session token cache. rp must outlive the receiver. */
 int iya_oidc_receiver_new_for_rp(const char *transmitter, iya_oidc_on_end_fn on_end, void *user, iya_oidc_rp *rp,
                                  const char *scope, iya_oidc_receiver **out, iya_oidc_error *err);
+/* A receiver from options. tls_ca is a PEM trust chain, a file path, or
+   NULL/"" for rp's tlsCa (or the system store). tls_cert and tls_key must be
+   NULL or "": the relying party authenticates to the transmitter with its
+   client-credentials token, as oidc-caep-risc-rust does, and holds no TLS
+   client identity. add_subjects is 1 (the default after
+   iya_oidc_receiver_options_init) or 0; rp's ssf.addSubjects false turns it
+   off too. pep_of is the relying party whose token authorizes every
+   transmitter call (scope, NULL or "": ssf.manage), whose session cache loses
+   an ended session, and whose PEP the stream serves (pep-policies-changed is
+   asked for when it wants events); it must outlive the receiver. Without
+   pep_of, authorization (a whole Authorization header value) or nothing is
+   sent. poll_interval_ms 0 is rp's pollIntervalMs, else 5000. */
+typedef struct iya_oidc_receiver_options {
+  const char *transmitter;
+  int poll_interval_ms;
+  const char *tls_ca;
+  const char *tls_cert;
+  const char *tls_key;
+  const char *description;
+  int add_subjects;
+  iya_oidc_rp *pep_of;
+  const char *scope;
+  const char *authorization;
+} iya_oidc_receiver_options;
+void iya_oidc_receiver_options_init(iya_oidc_receiver_options *options);
+int iya_oidc_receiver_create(const iya_oidc_receiver_options *options, iya_oidc_on_end_fn on_end, void *user,
+                             iya_oidc_receiver **out, iya_oidc_error *err);
 int iya_oidc_receiver_on(iya_oidc_receiver *rx, const char *event_type, iya_oidc_on_event_fn fn, void *user,
                          iya_oidc_error *err);
 int iya_oidc_receiver_start(iya_oidc_receiver *rx, iya_oidc_error *err);
