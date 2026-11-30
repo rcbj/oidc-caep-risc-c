@@ -429,6 +429,33 @@ int iya_oidc_userinfo(iya_oidc_rp *rp, const char *access_token, const char *exp
   }
 }
 
+int iya_oidc_decide(iya_oidc_rp *rp, const iya_oidc_login *login, const char *action, const char *resource_type,
+                    const char *resource_id, const char *userinfo_json, iya_oidc_decision *out, iya_oidc_error *err) {
+  try {
+    auto *wrap = reinterpret_cast<RpWrap *>(rp);
+    if (!wrap || !wrap->rp) {
+      iya::OidcError e("validation", "relying party is null");
+      return FailOidc(err, e);
+    }
+    iya::Login who;
+    if (login) who = reinterpret_cast<const LoginWrap *>(login)->login;
+    iya::PepDecision decision =
+        wrap->rp->Decide(who, Str(action), Str(resource_type), Str(resource_id), Str(userinfo_json));
+    if (out) {
+      std::memset(out, 0, sizeof *out);
+      std::snprintf(out->kind, sizeof out->kind, "%s", decision.kind.c_str());
+      std::snprintf(out->why, sizeof out->why, "%s", decision.why.c_str());
+      out->http_status = decision.http_status;
+      out->permit = decision.permit ? 1 : 0;
+    }
+    return IYA_OIDC_OK;
+  } catch (const iya::OidcError &e) {
+    return FailOidc(err, e);
+  } catch (const std::exception &e) {
+    return FailOther(err, e);
+  }
+}
+
 char *iya_oidc_end_session_url(iya_oidc_rp *rp, const char *id_token, const char *state) {
   auto *wrap = reinterpret_cast<RpWrap *>(rp);
   if (!wrap || !wrap->rp) return nullptr;

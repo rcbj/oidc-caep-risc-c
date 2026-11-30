@@ -151,6 +151,17 @@ struct ResourceResponse {
   std::string header(const std::string &name) const;
 };
 
+// The answer of the embedded PEP. http_status is 200 only for a Permit.
+// kind is permit, deny, or unavailable. A missing pep section is Unavailable
+// ("no pep section is configured") and does not throw. No signed-in subject
+// is Deny ("no signed-in session") and the PDP is not asked.
+struct PepDecision {
+  std::string kind;
+  std::string why;
+  int http_status = 403;
+  bool permit = false;
+};
+
 class RelyingParty {
  public:
   ~RelyingParty();
@@ -166,8 +177,15 @@ class RelyingParty {
                  const std::string &session_id);
   Login Refresh(const std::string &refresh_token, const std::string &scope, const Login *previous);
   Access ClientCredentials(const std::string &scope);
+  // The UserInfo document as a JSON object. UserInfoSubject returns its sub.
+  std::string UserInfo(const std::string &access_token, const std::string &expected_sub);
   std::string UserInfoSubject(const std::string &access_token, const std::string &expected_sub);
   std::string EndSessionURL(const EndSessionOptions &opts);
+  // action, resource type, resource id. userinfo_json is a UserInfo object
+  // laid over the ID token claims. The subject id is the username claim
+  // (from the ID token only), else preferred_username, else sub.
+  PepDecision Decide(const Login &login, const std::string &action, const std::string &resource_type,
+                     const std::string &resource_id, const std::string &userinfo_json = {});
 
   // A valid access token for a session: the cached one while it has more than
   // 30 seconds left, otherwise one from the refresh token (the cache is updated).
@@ -197,6 +215,21 @@ class RelyingParty {
   std::string tls_ca() const;
   std::string ssf_transmitter() const;
   int poll_interval_ms() const;
+  bool has_pep() const;
+  // Status safe to put on a health page. No assertion key and no PEM.
+  std::string PepStatusJSON() const;
+  // ssf.addSubjects false turns Add Subject and Remove Subject off. Default on.
+  bool add_subjects() const;
+  // local, or central with a Permit cache: the receiver asks for policy events.
+  bool PepWantsEvents() const;
+  // The section's signals flag (inherited from the library when omitted).
+  bool PepUsesSignals() const;
+  std::string PepApplication() const;
+  // "requested", "excluded", "down", or "none". No change unless the PEP
+  // wants events and its signals are on; otherwise it keeps polling.
+  void ReportPepStream(const std::string &state);
+  // The inner event object. A failure is logged and does not throw.
+  void OnPepPolicy(const std::string &event_json);
 
  private:
   struct Impl;
@@ -229,6 +262,10 @@ class SignalsReceiver {
     std::string tls_ca;
     std::vector<std::string> events_requested;
     std::vector<std::string> end_on;
+    // When set, and the relying party has a PEP that wants events, the
+    // receiver also asks for pep-policies-changed and adds subjects.
+    // The relying party must outlive the receiver.
+    RelyingParty *relying_party = nullptr;
   };
 
   ~SignalsReceiver();
@@ -246,6 +283,7 @@ class SignalsReceiver {
   void Untrack(const std::string &local_id);
   void Verify(const std::string &state);
   std::string stream_id() const;
+  std::vector<std::string> events_requested() const;
 
  private:
   struct Impl;
