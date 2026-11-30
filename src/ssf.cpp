@@ -8,15 +8,19 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <initializer_list>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <thread>
 #include <utility>
 
 #include "b64.hpp"
 #include "crypto.hpp"
 #include "http.hpp"
+#include "iya/pep.hpp"
 #include "json.hpp"
 #include "util.hpp"
 
@@ -310,7 +314,7 @@ struct SessionIndex {
     return nullptr;
   }
 
-  void Add(J session) {
+  std::optional<J> Add(J session) {
     std::lock_guard<std::mutex> lock(mu);
     std::string local_id = Sprint(session.find("local_id"));
     if (static_cast<int>(sessions.size()) >= max && !Find(local_id)) {
@@ -341,20 +345,25 @@ struct SessionIndex {
     if (email && email->type == JType::String && !email->s.empty()) session.set("email", J::str(ToLower(email->s)));
     bool exists = Find(local_id) != nullptr;
     if (!exists) order.push_back(local_id);
+    std::optional<J> previous;
     if (exists) {
-      for (auto &kv : sessions)
-        if (kv.first == local_id) kv.second = std::move(session);
+      for (auto &kv : sessions) {
+        if (kv.first != local_id) continue;
+        previous = kv.second;
+        kv.second = std::move(session);
+      }
     } else {
       sessions.emplace_back(local_id, std::move(session));
     }
+    return previous;
   }
 
-  void Remove(const std::string &local_id) {
+  std::optional<J> Take(const std::string &local_id) {
     std::lock_guard<std::mutex> lock(mu);
-    bool found = false;
+    std::optional<J> gone;
     for (const auto &kv : sessions)
-      if (kv.first == local_id) found = true;
-    if (!found) return;
+      if (kv.first == local_id) gone = kv.second;
+    if (!gone) return std::nullopt;
     sessions.erase(std::remove_if(sessions.begin(), sessions.end(),
                                   [&](const std::pair<std::string, J> &kv) { return kv.first == local_id; }),
                    sessions.end());
@@ -362,6 +371,14 @@ struct SessionIndex {
     for (const auto &key : order)
       if (key != local_id) kept.push_back(key);
     order.swap(kept);
+    return gone;
+  }
+
+  std::vector<J> Live() {
+    std::lock_guard<std::mutex> lock(mu);
+    std::vector<J> out;
+    for (const auto &kv : sessions) out.push_back(kv.second);
+    return out;
   }
 
   std::vector<std::string> FindIf(const std::function<bool(const J &)> &match) {
@@ -449,6 +466,13 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
   int poll_ms = 5000;
   int max_events = 50;
   SessionIndex index;
+  RelyingParty *relying_party = nullptr;
+  bool add_subjects = true;
+  // Subjects the transmitter accepted, by the stringified subject. The
+  // application subject is not recorded: it is never removed.
+  std::set<std::string> added;
+  // "requested" or "excluded" once the stream is known, restored after a poll.
+  std::string pep_stream;
 
   std::mutex mu;
   std::condition_variable cv;
@@ -553,6 +577,56 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
     return keys;
   }
 
+  void Note(const std::string &line) { std::fprintf(stderr, "%s\n", line.c_str()); }
+
+  // A reused poll stream can predate pep-policies-changed. PATCH the missing
+  // types. A refusal is logged and the stream is kept; the receiver still starts.
+  J WithRequestedEvents(J stream, const std::string &endpoint) {
+    const J *requested = stream.find("events_requested");
+    const J *delivered = stream.find("events_delivered");
+    const J *list = nullptr;
+    if (requested && requested->type == JType::Array) list = requested;
+    else if (delivered && delivered->type == JType::Array) list = delivered;
+    else return stream;
+    std::vector<std::string> have;
+    for (const J &item : list->a) have.push_back(Sprint(&item));
+    std::vector<std::string> missing;
+    for (const auto &one : events_requested) {
+      bool found = false;
+      for (const auto &got : have)
+        if (got == one) found = true;
+      if (!found) missing.push_back(one);
+    }
+    if (missing.empty()) return stream;
+    std::vector<std::string> merged = have;
+    merged.insert(merged.end(), missing.begin(), missing.end());
+    J body = J::obj();
+    body.set("stream_id", J::str(Sprint(stream.find("stream_id"))));
+    J wanted = J::arr();
+    for (const auto &one : merged) wanted.a.push_back(J::str(one));
+    body.set("events_requested", wanted);
+    std::string stream_id = Sprint(stream.find("stream_id"));
+    std::string joined;
+    for (size_t i = 0; i < missing.size(); i++) {
+      if (i) joined += ", ";
+      joined += missing[i];
+    }
+    try {
+      Answer patched = Call("PATCH", endpoint, &body);
+      if (patched.status == 200 && patched.doc.type == JType::Object &&
+          Sprint(patched.doc.find("stream_id")) == stream_id) {
+        if (!patched.doc.find("delivery") && stream.find("delivery"))
+          patched.doc.set("delivery", *stream.find("delivery"));
+        return patched.doc;
+      }
+      Note("ssf: adding " + joined + " to stream " + stream_id + " answered " + std::to_string(patched.status) + ": " +
+           Clip(CompactOf(patched.doc), 300));
+    } catch (const std::exception &e) {
+      Note("ssf: adding " + joined + " to stream " + stream_id + " failed: " + e.what());
+    }
+    return stream;
+  }
+
   J EnsureStream() {
     std::string endpoint;
     {
@@ -572,7 +646,7 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
         const J *delivery = item->find("delivery");
         if (delivery && delivery->type == JType::Object && Sprint(delivery->find("method")) == kPoll &&
             !Sprint(item->find("stream_id")).empty())
-          return *item;
+          return WithRequestedEvents(*item, endpoint);
       }
     } else if (answer.status != 404) {
       throw OidcError("ssf", Fmt("listing the streams at %s answered %d: %s", endpoint.c_str(), answer.status,
@@ -663,6 +737,10 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
     if (!events || events->type != JType::Object || events->o.empty())
       throw OidcError("validation", "the SET carries no events");
     for (const auto &ev : events->o) {
+      if (relying_party && ev.first == iya::pep::kPoliciesChangedEvent) {
+        std::string event_body = ev.second.type == JType::Null ? std::string("{}") : Stringify(ev.second);
+        relying_party->OnPepPolicy(event_body);
+      }
       const J *body = &ev.second;
       const J *subject_src = nullptr;
       const J *sub_id = payload.find("sub_id");
@@ -690,7 +768,10 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
           event.ended = false;
         }
         if (event.ended) {
-          for (const auto &local_id : sessions) index.Remove(local_id);
+          for (const auto &local_id : sessions) {
+            auto gone = index.Take(local_id);
+            if (gone) SubjectGone(*gone);
+          }
         }
       }
       std::vector<std::function<void(const SignalEvent &)>> handlers_now;
@@ -821,6 +902,7 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
           } catch (...) {
             err = std::current_exception();
           }
+          self->NotePoll(err == nullptr);
           {
             std::lock_guard<std::mutex> lk(self->mu);
             current->result = result;
@@ -835,6 +917,151 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
       if (flight->err) std::rethrow_exception(flight->err);
       return flight->result;
     }
+  }
+
+  void NotePoll(bool ok) {
+    if (!relying_party) return;
+    if (!ok) {
+      relying_party->ReportPepStream("down");
+      return;
+    }
+    std::string state;
+    bool live = false;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      live = running;
+      state = pep_stream;
+    }
+    if (live && (state == "requested" || state == "excluded")) relying_party->ReportPepStream(state);
+  }
+
+  void RememberPep(const J &stream) {
+    if (!relying_party || !relying_party->PepUsesSignals() || !relying_party->PepWantsEvents()) return;
+    const J *delivered = stream.find("events_delivered");
+    const J *requested = stream.find("events_requested");
+    const J *list = nullptr;
+    if (delivered && delivered->type == JType::Array) list = delivered;
+    else if (requested && requested->type == JType::Array) list = requested;
+    bool carried = true;
+    if (list) {
+      carried = false;
+      for (const J &item : list->a)
+        if (Sprint(&item) == iya::pep::kPoliciesChangedEvent) carried = true;
+    }
+    std::string state = carried ? "requested" : "excluded";
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      pep_stream = state;
+    }
+    relying_party->ReportPepStream(state);
+  }
+
+  J SubjectOfSession(const J &session) {
+    std::string issuer;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      if (have_config) issuer = Sprint(config.find("issuer"));
+    }
+    std::string person = Sprint(session.find("person"));
+    if (!person.empty()) {
+      if (issuer.empty()) return J();
+      J subject = J::obj();
+      subject.set("format", J::str("iss_sub"));
+      subject.set("iss", J::str(issuer));
+      subject.set("sub", J::str(person));
+      return subject;
+    }
+    std::string email = Sprint(session.find("email"));
+    if (email.empty()) return J();
+    J subject = J::obj();
+    subject.set("format", J::str("email"));
+    subject.set("email", J::str(ToLower(email)));
+    return subject;
+  }
+
+  bool SubjectEndpoint(const char *name, std::string &endpoint, std::string &stream_id) {
+    std::lock_guard<std::mutex> lock(mu);
+    if (!running || !have_config) return false;
+    endpoint = Sprint(config.find(name));
+    stream_id = Sprint(stream.find("stream_id"));
+    return !endpoint.empty() && !stream_id.empty();
+  }
+
+  bool SubjectCall(const std::string &endpoint, const J &body, const std::string &what) {
+    try {
+      Answer answer = Call("POST", endpoint, &body);
+      if (answer.status == 200 || answer.status == 201 || answer.status == 204) return true;
+      Note("ssf: " + what + " answered " + std::to_string(answer.status) + ": " + Clip(CompactOf(answer.doc), 300));
+    } catch (const std::exception &e) {
+      Note("ssf: " + what + " failed: " + e.what());
+    }
+    return false;
+  }
+
+  void SubjectAdded(const J &session) {
+    if (!add_subjects) return;
+    std::string endpoint;
+    std::string stream_id;
+    if (!SubjectEndpoint("add_subject_endpoint", endpoint, stream_id)) return;
+    J subject = SubjectOfSession(session);
+    if (subject.type != JType::Object) return;
+    std::string key = Stringify(subject);
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      if (added.count(key)) return;
+    }
+    std::string format = Sprint(subject.find("format"));
+    J body = J::obj();
+    body.set("stream_id", J::str(stream_id));
+    body.set("subject", subject);
+    body.set("verified", J::boolean(true));
+    std::string what = "Add Subject (" + format + ") for a signed-in person on stream " + stream_id;
+    if (SubjectCall(endpoint, body, what)) {
+      std::lock_guard<std::mutex> lock(mu);
+      added.insert(key);
+    }
+  }
+
+  void ApplicationAdded(const std::string &application) {
+    if (!add_subjects || application.empty()) return;
+    std::string endpoint;
+    std::string stream_id;
+    if (!SubjectEndpoint("add_subject_endpoint", endpoint, stream_id)) return;
+    J subject = J::obj();
+    subject.set("format", J::str("opaque"));
+    subject.set("id", J::str(application));
+    J body = J::obj();
+    body.set("stream_id", J::str(stream_id));
+    body.set("subject", subject);
+    body.set("verified", J::boolean(true));
+    SubjectCall(endpoint, body, "Add Subject (opaque) for the application on stream " + stream_id);
+  }
+
+  void SubjectGone(const J &session) {
+    if (!add_subjects) return;
+    J subject = SubjectOfSession(session);
+    if (subject.type != JType::Object) return;
+    std::string key = Stringify(subject);
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      if (!added.count(key)) return;
+    }
+    for (const J &other : index.Live()) {
+      J theirs = SubjectOfSession(other);
+      if (theirs.type == JType::Object && Stringify(theirs) == key) return;
+    }
+    std::string endpoint;
+    std::string stream_id;
+    if (!SubjectEndpoint("remove_subject_endpoint", endpoint, stream_id)) return;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      if (!added.erase(key)) return;
+    }
+    std::string format = Sprint(subject.find("format"));
+    J body = J::obj();
+    body.set("stream_id", J::str(stream_id));
+    body.set("subject", subject);
+    SubjectCall(endpoint, body, "Remove Subject (" + format + ") for a signed-out person on stream " + stream_id);
   }
 };
 
@@ -855,6 +1082,17 @@ std::unique_ptr<SignalsReceiver> SignalsReceiver::New(
   impl->request_headers = std::move(opts.request_headers);
   impl->on_response = std::move(opts.on_response);
   impl->events_requested = opts.events_requested.empty() ? DefaultRequested() : opts.events_requested;
+  impl->relying_party = opts.relying_party;
+  if (opts.relying_party) {
+    impl->add_subjects = opts.relying_party->add_subjects();
+    if (opts.relying_party->PepWantsEvents()) {
+      const std::string event = iya::pep::kPoliciesChangedEvent;
+      bool have = false;
+      for (const auto &one : impl->events_requested)
+        if (one == event) have = true;
+      if (!have) impl->events_requested.push_back(event);
+    }
+  }
   impl->end_on = opts.end_on.empty() ? DefaultEnding() : opts.end_on;
   impl->description = opts.description;
   impl->tls_ca = opts.tls_ca;
@@ -883,6 +1121,7 @@ void SignalsReceiver::Start() {
   const J *delivery = stream.find("delivery");
   if (!delivery || delivery->type != JType::Object || Sprint(delivery->find("endpoint_url")).empty())
     throw OidcError("ssf", "the stream has no poll endpoint_url");
+  impl_->RememberPep(stream);
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
     impl_->stream = std::move(stream);
@@ -892,6 +1131,9 @@ void SignalsReceiver::Start() {
     impl_->stop = false;
     impl_->loop_exited = false;
   }
+  if (impl_->relying_party && impl_->relying_party->PepWantsEvents())
+    impl_->ApplicationAdded(impl_->relying_party->PepApplication());
+  for (const J &session : impl_->index.Live()) impl_->SubjectAdded(session);
   auto self = impl_;
   std::thread([self] { self->Loop(); }).detach();
 }
@@ -904,6 +1146,7 @@ void SignalsReceiver::Stop() {
     impl_->stop = true;
     impl_->cv.notify_all();
   }
+  if (impl_->relying_party) impl_->relying_party->ReportPepStream("down");
   std::unique_lock<std::mutex> lock(impl_->mu);
   impl_->cv.wait_for(lock, std::chrono::seconds(20), [&] { return impl_->loop_exited; });
 }
@@ -915,12 +1158,18 @@ void SignalsReceiver::Track(const std::string &local_id, const std::string &pers
   J session = J::obj();
   session.set("local_id", J::str(local_id));
   session.set("person", J::str(person));
-  if (!email.empty()) session.set("email", J::str(email));
+  if (!email.empty()) session.set("email", J::str(ToLower(email)));
   if (!idp_session.empty()) session.set("idp_session", J::str(idp_session));
-  impl_->index.Add(std::move(session));
+  J stored = session;
+  auto previous = impl_->index.Add(std::move(session));
+  if (previous) impl_->SubjectGone(*previous);
+  impl_->SubjectAdded(stored);
 }
 
-void SignalsReceiver::Untrack(const std::string &local_id) { impl_->index.Remove(local_id); }
+void SignalsReceiver::Untrack(const std::string &local_id) {
+  auto gone = impl_->index.Take(local_id);
+  if (gone) impl_->SubjectGone(*gone);
+}
 
 void SignalsReceiver::Verify(const std::string &state) {
   std::string endpoint;
@@ -943,5 +1192,7 @@ std::string SignalsReceiver::stream_id() const {
   std::lock_guard<std::mutex> lock(impl_->mu);
   return Sprint(impl_->stream.find("stream_id"));
 }
+
+std::vector<std::string> SignalsReceiver::events_requested() const { return impl_->events_requested; }
 
 }  // namespace iya

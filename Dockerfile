@@ -2,7 +2,7 @@
 # The demo image below does not run it.
 FROM debian:bookworm AS test
 # python3 and openssl run scripts/trust_chain.py in tests/trust.c.
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake pkg-config libssl-dev ca-certificates python3 openssl && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake pkg-config libssl-dev ca-certificates git python3 openssl && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 # Only what the build and the suite read, so a new trust chain in demo/ does not
 # rebuild or retest anything.
@@ -18,7 +18,7 @@ RUN cmake -S . -B /tmp/build -DCMAKE_BUILD_TYPE=Release && cmake --build /tmp/bu
 RUN sh tests/package/check.sh iya_oidc iya_oidc IYA_OIDC /tmp/build
 
 FROM debian:bookworm AS build
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake pkg-config libssl-dev ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake pkg-config libssl-dev ca-certificates git && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY CMakeLists.txt VERSION ./
 COPY cmake cmake

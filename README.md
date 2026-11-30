@@ -139,6 +139,8 @@ The accepted algorithms are `idTokenSigningAlgs` (default `["RS256"]`) narrowed 
 | `allowInsecure` | Allows a non-loopback `http` provider in development. It does not relax the redirect-URI rule. |
 | `ssf.transmitter` | Transmitter base URL. A trailing slash is removed. Required only when `signals` is on and the object is present. |
 | `ssf.pollIntervalMs` | Poll pause in milliseconds. `3000` stays a poll interval. |
+| `ssf.addSubjects` | Omitted or `true` adds a signed-in person to the transmitter and removes them when their last session ends. `false` turns that off. Any other value is refused. Stored only when `signals` is on and `ssf.transmitter` is set. |
+| `pep` | Optional object. Off unless present. Builds the embedded PEP (`docs/remote-pep.md`). `name` and `assertionKey` are required. `mode` defaults to `local`. Unknown members are refused. |
 
 ## Tests
 
@@ -156,7 +158,7 @@ python3 scripts/live_iya_sts.py
 
 The script starts the latest `main` of iya-sts in a container (memory mode, no persistence, no clustering), registers the demo with it, signs in through the demo, emits CAEP `credential-change` and then `session-revoked`, and requires the demo's `GET /live-status` to show both, the second one with the local session ended. It prints JSON ending in `"ok": true`. `IYA_STS_URL` uses an iya-sts that is already running (and does not stop it), `IYA_STS_IMAGE` starts a fresh container from that image, and otherwise iya-sts `main` is cloned and built. `LIVE_STS_PORT` (default 18528) and `LIVE_DEMO_PORT` (default 18628) are the host ports; 3000, 8081 and 18481-18495 are refused. Always use a fresh iya-sts: a second run against an already-registered client is not supported. The library and the demo build and run only in containers; the script needs the host's `python3` (standard library) and Docker.
 
-`GET /live-status` answers `{"signedIn", "subject", "receiver", "events": [{"type", "jti"}]}` and never a token. When a `session-revoked` event matches no tracked session, the demo ends its one local session and untracks it.
+`GET /live-status` answers `{"signedIn", "subject", "receiver", "events": [{"type", "jti"}], "username", "sub", "acr", "pep"}` and never a token. `username` comes from UserInfo. `pep` is the PEP status when a `pep` section is configured, and `null` otherwise; it carries no key. When a `session-revoked` event matches no tracked session, the demo ends its one local session and untracks it.
 
 `.github/workflows/nightly.yml` runs the unit suite and the live script every day at 07:50 UTC (`50 7 * * *`), and on demand. Push and pull-request CI stays in `tests.yml`.
 
@@ -192,7 +194,15 @@ The demo image build copies `demo/` after compiling, and `.dockerignore` admits 
 docker compose up --build
 ```
 
-`GET /healthz` returns `ok`. `GET /` is the page. `GET /login` starts the code flow and redirects. `GET /callback` completes the code exchange. `POST /logout` signs the local session out. `GET /live-status` reports the sign-in and the accepted Shared Signals events as JSON, without tokens. The signals receiver runs when `signals` is not `false`.
+`GET /healthz` returns `ok`. `GET /` is the page. `GET /login` starts the code flow and redirects. `GET /callback` completes the code exchange. `POST /logout` signs the local session out. `GET /live-status` reports the sign-in (`signedIn`, `subject`, `username`, `sub`, `acr`), the accepted Shared Signals events, and `pep` as JSON, without tokens. The signals receiver runs when `signals` is not `false`.
+
+The top bar links `/`, `/attribute-protected`, and `/orders/42`. Those two pages are 401 while signed out. With a `pep` section, `GET /attribute-protected` is `read` on `attribute-protected` (`attr1` must be `abc123`) and `GET /orders/42` is `read` on `order` (the sign-in must carry an `acr`); anything else the PEP answers is 403. Without a `pep` section both are 403 and the PDP is not asked. A signed-in home says `Signed in as` the UserInfo `username`, then `preferred_username`, then `sub`. See `docs/remote-pep.md`.
+
+```sh
+python scripts/configure_iya_sts.py --config demo/oidc.json --pep
+```
+
+A bare `--pep` is `local`. `--pep central` asks iya-sts for every decision. The script writes `demo/generated/pep-key.pem` (mode 0600, never printed) and a `pep` section. It does not print the key.
 
 `docker-compose.yml` sets `network_mode: host` and does not publish a host port. The image sets `ENV PORT=3000`. The health check calls `http://127.0.0.1:${PORT}/healthz`. The running container's `PORT` wins over the shell's when the registrar runs.
 

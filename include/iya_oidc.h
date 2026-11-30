@@ -73,6 +73,20 @@ int iya_oidc_refresh(iya_oidc_rp *rp, const char *refresh_token, const char *sco
 int iya_oidc_client_credentials(iya_oidc_rp *rp, const char *scope, char **access_token, iya_oidc_error *err);
 int iya_oidc_userinfo(iya_oidc_rp *rp, const char *access_token, const char *expected_sub, char **sub_out,
                       iya_oidc_error *err);
+
+/* The embedded PEP. A Permit is http_status 200 and permit 1. Everything else
+   is 403. A missing pep section is kind "unavailable" and does not fail the
+   call. login NULL is no signed-in session. userinfo_json may be NULL.
+   out may be NULL. */
+typedef struct iya_oidc_decision {
+  char kind[32];
+  char why[2048];
+  int http_status;
+  int permit;
+} iya_oidc_decision;
+int iya_oidc_decide(iya_oidc_rp *rp, const iya_oidc_login *login, const char *action, const char *resource_type,
+                    const char *resource_id, const char *userinfo_json, iya_oidc_decision *out, iya_oidc_error *err);
+
 char *iya_oidc_end_session_url(iya_oidc_rp *rp, const char *id_token, const char *state);
 
 const char *iya_oidc_login_subject(const iya_oidc_login *login);

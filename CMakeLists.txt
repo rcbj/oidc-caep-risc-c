@@ -26,6 +26,15 @@ include(CMakePackageConfigHelpers)
 find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 
+# The embedded PEP. The pin is that commit, not a branch. A failed clone fails
+# this build. Its own tests stay off: this library's suite covers the wiring.
+include(FetchContent)
+FetchContent_Declare(iya_pep
+  GIT_REPOSITORY https://github.com/rcbj/iya-pep-c.git
+  GIT_TAG c4f2c3adbd704d3c5d567cecc4e304d3b09dc622)
+set(IYA_PEP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(iya_pep)
+
 # Static or shared as BUILD_SHARED_LIBS says (static when it is unset).
 add_library(iya_oidc
   src/b64.cpp
@@ -33,6 +42,7 @@ add_library(iya_oidc
   src/crypto.cpp
   src/http.cpp
   src/json.cpp
+  src/pep.cpp
   src/rp.cpp
   src/ssf.cpp
   src/util.cpp)
@@ -41,7 +51,7 @@ target_include_directories(iya_oidc
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
          $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(iya_oidc PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+target_link_libraries(iya_oidc PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads iya::pep)
 # The C++ headers need C++17; a consumer gets that from the target.
 target_compile_features(iya_oidc PUBLIC cxx_std_17)
 set_target_properties(iya_oidc PROPERTIES
@@ -49,7 +59,11 @@ set_target_properties(iya_oidc PROPERTIES
   POSITION_INDEPENDENT_CODE ON
   VERSION ${PROJECT_VERSION}
   # 0.x: every minor version may break the ABI.
-  SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR})
+  SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}
+  # libiya_pep is installed beside this library. Debian's DT_RUNPATH on a
+  # consumer does not apply to a dependency of a dependency, so this library
+  # has to name its own directory.
+  INSTALL_RPATH "$ORIGIN")
 
 # The library, its public headers (include/ holds nothing else), and a CMake package:
 #   find_package(iya_oidc REQUIRED)
@@ -90,6 +104,9 @@ target_include_directories(oidc_trust_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/
 target_link_libraries(oidc_trust_tests PRIVATE iya_oidc OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 add_executable(oidc_cpp_smoke tests/cpp_smoke.cpp)
 target_link_libraries(oidc_cpp_smoke PRIVATE iya_oidc)
+add_executable(oidc_pep_tests tests/pep_tests.cpp)
+target_include_directories(oidc_pep_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(oidc_pep_tests PRIVATE iya_oidc OpenSSL::Crypto)
 enable_testing()
 set(IYA_TESTS
   TestDefaultScopesAndAtHash
@@ -131,4 +148,6 @@ foreach(name ${IYA_TRUST_TESTS})
   set_tests_properties(${name} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 180)
 endforeach()
 add_test(NAME CppSmoke COMMAND oidc_cpp_smoke)
+add_test(NAME Pep COMMAND oidc_pep_tests)
+set_tests_properties(Pep PROPERTIES TIMEOUT 60)
 endif()

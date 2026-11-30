@@ -41,6 +41,8 @@ const char *kTxn = "oidc_txn";
 struct Session {
   iya::Login login;
   double expires = 0;
+  // The last UserInfo document. The heading's username comes from here.
+  std::string userinfo_json;
 };
 
 // One accepted Shared Signals event, for GET /live-status. Never a token.
@@ -147,11 +149,43 @@ std::string HtmlEscape(const std::string &s) {
   return out;
 }
 
-std::string Page(const std::string &title, const std::string &body) {
+std::string JsonString(const std::string &json, const char *key) {
+  if (json.empty()) return {};
+  try {
+    iya::J doc = iya::Parse(json);
+    const iya::J *value = doc.find(key);
+    if (value && value->type == iya::JType::String && !value->s.empty()) return value->s;
+  } catch (const std::exception &) {
+  }
+  return {};
+}
+
+// UserInfo's username, then preferred_username, then sub. The login's own
+// fields are the fallback when UserInfo has not answered.
+std::string DisplayName(const Session &sess) {
+  std::string who = JsonString(sess.userinfo_json, "username");
+  if (who.empty()) who = JsonString(sess.userinfo_json, "preferred_username");
+  if (who.empty()) who = JsonString(sess.userinfo_json, "sub");
+  if (who.empty()) who = sess.login.preferred_username;
+  if (who.empty()) who = sess.login.email;
+  if (who.empty()) who = sess.login.subject;
+  return who;
+}
+
+std::string Page(const std::string &title, const std::string &body, const std::string &account = {}) {
+  std::string menu;
+  if (!account.empty()) {
+    menu = "<details class=\"acct-menu\"><summary>" + HtmlEscape(account) +
+           "</summary><div role=\"menu\"><a role=\"menuitem\" href=\"/login?prompt=login\">Sign in with another account</a>"
+           "<form method=\"post\" action=\"/logout\"><button type=\"submit\">Sign out</button></form></div></details>";
+  }
+  std::string nav =
+      "<nav class=\"site-nav\"><a href=\"/attribute-protected\">Attribute-protected</a> "
+      "<a href=\"/orders/42\">Order 42</a></nav>";
   return "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>" +
          HtmlEscape(title) +
-         "</title><link rel=\"stylesheet\" href=\"/styles.css\"></head>\n<body><header><a href=\"/\">oidc-caep-risc-c demo</a></header><main>\n" +
-         body +
+         "</title><link rel=\"stylesheet\" href=\"/styles.css\"></head>\n<body><header class=\"topbar\"><a href=\"/\">oidc-caep-risc-c demo</a>" +
+         nav + menu + "</header><main>\n" + body +
          "\n</main><footer>A traditional web application signing in with OpenID Connect through oidc-caep-risc-c.</footer></body>\n</html>\n";
 }
 
@@ -340,7 +374,7 @@ struct App {
   }
 
   void Send(int fd, int status, const std::string &body, const std::string &type, const std::vector<std::string> &cookies) {
-    std::string reason = status == 200 ? "OK" : status == 302 ? "Found" : status == 303 ? "See Other" : status == 400 ? "Bad Request" : status == 404 ? "Not Found" : "Error";
+    std::string reason = status == 200 ? "OK" : status == 302 ? "Found" : status == 303 ? "See Other" : status == 400 ? "Bad Request" : status == 401 ? "Unauthorized" : status == 403 ? "Forbidden" : status == 404 ? "Not Found" : "Error";
     std::ostringstream msg;
     msg << "HTTP/1.1 " << status << " " << reason << "\r\n";
     msg << "Content-Type: " << type << "\r\n";
@@ -436,11 +470,35 @@ struct App {
     if (rp) rp->RemoveSession(sid);
   }
 
-  // {signedIn, subject, receiver, events: [{type, jti}]} for scripts/live_iya_sts.py.
-  // It never includes a token or an ID Token claim set.
+  // Asks UserInfo and keeps the document on the session. A failure leaves the last one.
+  std::string FetchUserInfo(iya::RelyingParty *party, const std::string &sid, Session &sess) {
+    if (!party || sid.empty() || sess.login.subject.empty()) return sess.userinfo_json;
+    try {
+      iya::Access access = party->SessionAccessToken(sid);
+      std::string body = party->UserInfo(access.access_token, sess.login.subject);
+      if (!body.empty()) {
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = sessions.find(sid);
+        if (it != sessions.end()) it->second.userinfo_json = body;
+        sess.userinfo_json = body;
+      }
+    } catch (const std::exception &) {
+    }
+    return sess.userinfo_json;
+  }
+
+  // {signedIn, subject, receiver, events, username, sub, acr, pep} for
+  // scripts/live_iya_sts.py. subject stays preferred_username, then email,
+  // then sub. username comes from UserInfo. pep is the PEP status, with no key.
   void LiveStatus(int fd, const Req &req) {
     Session sess;
     std::string sid = SessionOf(req, &sess);
+    iya::RelyingParty *party = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      party = Relying();
+    }
+    if (!sid.empty() && party) FetchUserInfo(party, sid, sess);
     iya::J doc = iya::J::obj();
     doc.set("signedIn", iya::J::boolean(!sid.empty()));
     std::string who;
@@ -450,6 +508,23 @@ struct App {
       if (who.empty()) who = sess.login.subject;
     }
     doc.set("subject", who.empty() ? iya::J() : iya::J::str(who));
+    std::string username = sid.empty() ? std::string() : DisplayName(sess);
+    std::string sub = sid.empty() ? std::string() : sess.login.subject;
+    if (sub.empty()) sub = JsonString(sess.userinfo_json, "sub");
+    std::string acr = JsonString(sess.userinfo_json, "acr");
+    if (acr.empty() && !sid.empty()) acr = sess.login.acr;
+    doc.set("username", username.empty() ? iya::J() : iya::J::str(username));
+    doc.set("sub", sub.empty() ? iya::J() : iya::J::str(sub));
+    doc.set("acr", acr.empty() ? iya::J() : iya::J::str(acr));
+    if (party && party->has_pep()) {
+      try {
+        doc.set("pep", iya::Parse(party->PepStatusJSON()));
+      } catch (const std::exception &) {
+        doc.set("pep", iya::J::obj());
+      }
+    } else {
+      doc.set("pep", iya::J());
+    }
     iya::J list = iya::J::arr();
     {
       std::lock_guard<std::mutex> lock(mu);
@@ -533,7 +608,13 @@ struct App {
       }
       if (have) {
         try {
-          party->UserInfoSubject(access.access_token, sess.login.subject);
+          std::string info = party->UserInfo(access.access_token, sess.login.subject);
+          if (!info.empty()) {
+            std::lock_guard<std::mutex> lock(mu);
+            auto it = sessions.find(sid);
+            if (it != sessions.end()) it->second.userinfo_json = info;
+            sess.userinfo_json = info;
+          }
           token_note = "UserInfo confirmed the subject with a " + access.token_type +
                        " access token from the session cache.";
         } catch (const std::exception &e) {
@@ -542,9 +623,7 @@ struct App {
       }
     }
     if (!sid.empty()) {
-      std::string who = sess.login.preferred_username;
-      if (who.empty()) who = sess.login.email;
-      if (who.empty()) who = sess.login.subject;
+      std::string who = DisplayName(sess);
       std::string rows;
       for (const auto &row : {std::pair<const char *, std::string>{"Subject", sess.login.subject},
                               {"Issuer", sess.login.issuer},
@@ -559,7 +638,7 @@ struct App {
                          HtmlEscape(token_note) + "</small></p><p><small>Shared Signals: " +
                          HtmlEscape(State()) +
                          "</small></p><form method=\"post\" action=\"/logout\"><button type=\"submit\">Sign out</button></form>";
-      Send(fd, 200, Page("Signed in", body), "text/html; charset=utf-8", {});
+      Send(fd, 200, Page("Signed in", body, who), "text/html; charset=utf-8", {});
       return;
     }
     std::string issuer;
@@ -572,7 +651,7 @@ struct App {
     Send(fd, 200, Page("Sign in", body), "text/html; charset=utf-8", {});
   }
 
-  void Login(int fd) {
+  void Login(int fd, const Req &req) {
     iya::RelyingParty *party = nullptr;
     std::string err;
     {
@@ -586,7 +665,11 @@ struct App {
       return;
     }
     try {
-      iya::Transaction txn = party->Authorize();
+      iya::AuthorizeOptions opts;
+      auto query = QueryMap(req.query);
+      auto prompt = query.find("prompt");
+      if (prompt != query.end()) opts.prompt = prompt->second;
+      iya::Transaction txn = party->Authorize(opts);
       std::map<std::string, std::string> saved = {{"state", txn.state},
                                                   {"nonce", txn.nonce},
                                                   {"code_verifier", txn.code_verifier},
@@ -667,6 +750,52 @@ struct App {
     Redirect(fd, 303, "/", {Cookie(kSession, "", "/", 0)});
   }
 
+  // 401 before the PEP is asked. No PEP is 403 and Decide is not called.
+  // GET is read; any other method on an order is write.
+  void Protected(int fd, const Req &req, const std::string &action, const std::string &resource_type,
+                 const std::string &resource_id, bool order, const std::string &order_id) {
+    Session sess;
+    std::string sid = SessionOf(req, &sess);
+    if (sid.empty()) {
+      Send(fd, 401, Page("Sign in first", "<h1>Sign in first</h1><p><a href=\"/login\">Sign in</a></p>"),
+           "text/html; charset=utf-8", {});
+      return;
+    }
+    iya::RelyingParty *party = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      party = Relying();
+    }
+    if (!party || !party->has_pep()) {
+      Send(fd, 403, Page("Not allowed", "<h1>Not allowed</h1><p>No decision could be asked for.</p>"),
+           "text/html; charset=utf-8", {});
+      return;
+    }
+    std::string info = FetchUserInfo(party, sid, sess);
+    iya::PepDecision decision;
+    try {
+      decision = party->Decide(sess.login, action, resource_type, resource_id, info);
+    } catch (const std::exception &) {
+      Send(fd, 403, Page("Not allowed", "<h1>Not allowed</h1><p>No decision could be asked for.</p>"),
+           "text/html; charset=utf-8", {});
+      return;
+    }
+    if (decision.permit) {
+      if (order) {
+        std::string body = "<h1>Order " + HtmlEscape(order_id) + "</h1><p>The PEP permitted <code>" + HtmlEscape(action) +
+                           "</code>.</p>";
+        Send(fd, decision.http_status, Page("Order " + order_id, body), "text/html; charset=utf-8", {});
+        return;
+      }
+      Send(fd, decision.http_status,
+           Page("Allowed", "<h1>Allowed</h1><p>The PEP permitted it: your <code>attr1</code> is <code>abc123</code>.</p>"),
+           "text/html; charset=utf-8", {});
+      return;
+    }
+    Send(fd, decision.http_status == 0 ? 403 : decision.http_status,
+         Page("Not allowed", "<h1>Not allowed</h1>"), "text/html; charset=utf-8", {});
+  }
+
   void Route(int fd, const Req &req) {
     try {
       if (req.path == "/healthz") {
@@ -690,8 +819,21 @@ struct App {
         return;
       }
       if (req.path == "/login" && req.method == "GET") {
-        Login(fd);
+        Login(fd, req);
         return;
+      }
+      if (req.path == "/attribute-protected") {
+        Protected(fd, req, "read", "attribute-protected", "attr1", false, "");
+        return;
+      }
+      const std::string orders = "/orders/";
+      if (req.path.rfind(orders, 0) == 0) {
+        std::string id = req.path.substr(orders.size());
+        if (!id.empty() && id.find('/') == std::string::npos) {
+          bool read = req.method == "GET";
+          Protected(fd, req, read ? "read" : "write", "order", id, true, id);
+          return;
+        }
       }
       if (req.path == "/callback" && req.method == "GET") {
         Callback(fd, req);

@@ -17,6 +17,7 @@
 #include "crypto.hpp"
 #include "http.hpp"
 #include "json.hpp"
+#include "pep_wire.hpp"
 #include "util.hpp"
 
 namespace iya {
@@ -491,25 +492,35 @@ J Resolve(const J &raw, const std::string &base) {
   std::string tls_ca;
   bool has_ca = ReadTrust(raw.find("tlsCa"), base, tls_ca);
   std::string post = Trim(FirstString(raw, {"postLogoutRedirectUri", "post_logout_redirect_uri"}));
+  const J *ssf_raw = raw.find("ssf");
+  if (ssf_raw && ssf_raw->type == JType::Object) {
+    const J *add = ssf_raw->find("addSubjects");
+    if (add && add->type != JType::Null && add->type != JType::Bool)
+      throw OidcError("config", "ssf.addSubjects must be true or false");
+  } else if (ssf_raw && ssf_raw->type != JType::Null) {
+    throw OidcError("config", "ssf must be an object");
+  }
   J ssf;
   bool has_ssf = false;
-  if (signals) {
-    const J *doc = raw.find("ssf");
-    if (doc && doc->type == JType::Object) {
-      const J *tr = doc->find("transmitter");
-      std::string transmitter = tr ? Trim(Sprint(tr)) : std::string();
-      if (tr && tr->type != JType::Null && !transmitter.empty()) {
-        transmitter = TrimRightSlash(transmitter);
-        if (!StartsWith(transmitter, "http://") && !StartsWith(transmitter, "https://"))
-          throw OidcError("config", "ssf.transmitter must be an http(s) URL");
-        ssf = J::obj();
-        ssf.set("transmitter", J::str(transmitter));
-        const J *poll = doc->find("pollIntervalMs");
-        if (Truthy(poll)) ssf.set("pollIntervalMs", *poll);
-        has_ssf = true;
-      }
+  if (signals && ssf_raw && ssf_raw->type == JType::Object) {
+    const J *tr = ssf_raw->find("transmitter");
+    std::string transmitter = tr ? Trim(Sprint(tr)) : std::string();
+    if (tr && tr->type != JType::Null && !transmitter.empty()) {
+      transmitter = TrimRightSlash(transmitter);
+      if (!StartsWith(transmitter, "http://") && !StartsWith(transmitter, "https://"))
+        throw OidcError("config", "ssf.transmitter must be an http(s) URL");
+      ssf = J::obj();
+      ssf.set("transmitter", J::str(transmitter));
+      const J *poll = ssf_raw->find("pollIntervalMs");
+      if (Truthy(poll)) ssf.set("pollIntervalMs", *poll);
+      const J *add = ssf_raw->find("addSubjects");
+      if (add && add->type == JType::Bool) ssf.set("addSubjects", *add);
+      has_ssf = true;
     }
   }
+  const J *pep = raw.find("pep");
+  if (pep && pep->type != JType::Null && pep->type != JType::Object)
+    throw OidcError("config", "pep must be an object");
   std::string checked_redirect = CheckRedirect(redirect, "redirectUri");
   J out = J::obj();
   if (!issuer.empty()) out.set("issuer", J::str(issuer));
@@ -549,6 +560,7 @@ J Resolve(const J &raw, const std::string &base) {
   if (has_ca) out.set("tlsCa", J::str(tls_ca));
   if (!signals) out.set("signals", J::boolean(false));
   if (has_ssf) out.set("ssf", ssf);
+  if (pep && pep->type == JType::Object) out.set("pep", *pep);
   return out;
 }
 
@@ -906,6 +918,7 @@ struct RelyingParty::Impl {
   bool cc_set = false;
   std::shared_ptr<SessionStore> sessions = std::make_shared<MemorySessionStore>();
   std::mutex refresh_mu;
+  std::unique_ptr<PepBox> pep;
 
   ~Impl() {
     FreeKey(key);
@@ -1281,6 +1294,13 @@ std::unique_ptr<RelyingParty> RelyingParty::Make(const std::string &resolved_jso
     impl->dpop_jwk = PublicJWKOfP256(impl->dpop_key);
     impl->dpop_jkt = JWKThumbprint(impl->dpop_jwk);
   }
+  try {
+    impl->pep = BuildPep(config, metadata);
+    if (impl->pep) RefuseSharedDpop(*impl->pep, Sprint(config.find("dpopKeyPem")), impl->dpop_jkt);
+    if (impl->pep) impl->pep->pep.Start();
+  } catch (const iya::pep::PepError &e) {
+    throw OidcError("config", e.message.empty() ? std::string(e.what()) : e.message);
+  }
   impl->config = std::move(config);
   impl->metadata = std::move(metadata);
   return std::unique_ptr<RelyingParty>(new RelyingParty(std::move(impl)));
@@ -1502,7 +1522,7 @@ Access RelyingParty::ClientCredentials(const std::string &scope_in) {
   return token;
 }
 
-std::string RelyingParty::UserInfoSubject(const std::string &access_token, const std::string &expected_sub) {
+std::string RelyingParty::UserInfo(const std::string &access_token, const std::string &expected_sub) {
   if (expected_sub.empty()) throw OidcError("validation", "userinfo needs the subject to check the response against");
   std::string endpoint = Sprint(impl_->metadata.find("userinfo_endpoint"));
   if (endpoint.empty()) throw OidcError("discovery", "the provider has no userinfo_endpoint");
@@ -1510,24 +1530,27 @@ std::string RelyingParty::UserInfoSubject(const std::string &access_token, const
       impl_->Resource("GET", endpoint, access_token, {{"accept", "application/json, application/jwt"}}, nullptr, "protocol");
   if (answer.status == 401) throw OidcError("protocol", "userinfo refused the access token", "invalid_token");
   if (answer.status != 200) throw OidcError("protocol", Fmt("userinfo answered %d", answer.status));
+  J body;
   if (ToLower(answer.content_type).find("application/jwt") != std::string::npos) {
     Checks extra;
     extra.algorithms = impl_->algs;
     extra.relax_typ = true;
-    J claims = impl_->IdToken(Trim(answer.body), extra);
-    if (Sprint(claims.find("sub")) != expected_sub)
-      throw OidcError("validation", "userinfo sub does not match the ID token sub");
-    return Sprint(claims.find("sub"));
-  }
-  J body;
-  try {
-    body = Parse(answer.body);
-  } catch (const std::exception &) {
-    throw OidcError("protocol", "userinfo did not answer JSON");
+    body = impl_->IdToken(Trim(answer.body), extra);
+  } else {
+    try {
+      body = Parse(answer.body);
+    } catch (const std::exception &) {
+      throw OidcError("protocol", "userinfo did not answer JSON");
+    }
   }
   if (body.type != JType::Object) throw OidcError("validation", "userinfo did not answer a JSON object");
   if (Sprint(body.find("sub")) != expected_sub)
     throw OidcError("validation", "userinfo sub does not match the ID token sub");
+  return Stringify(body);
+}
+
+std::string RelyingParty::UserInfoSubject(const std::string &access_token, const std::string &expected_sub) {
+  J body = Parse(UserInfo(access_token, expected_sub));
   return Sprint(body.find("sub"));
 }
 
@@ -1659,6 +1682,159 @@ int RelyingParty::poll_interval_ms() const {
   return static_cast<int>(v);
 }
 
+namespace {
+
+J ClaimsOf(const Login &login) {
+  if (login.claims_json.empty()) return J::obj();
+  try {
+    J doc = Parse(login.claims_json);
+    if (doc.type == JType::Object) return doc;
+  } catch (const std::exception &) {
+  }
+  return J::obj();
+}
+
+std::string SubjectIdOf(const Login &login) {
+  std::string username = ClaimString(ClaimsOf(login), "username");
+  if (!username.empty()) return username;
+  if (!login.preferred_username.empty()) return login.preferred_username;
+  return login.subject;
+}
+
+PepDecision FromDecision(const iya::pep::Decision &decision) {
+  PepDecision out;
+  if (decision.kind == iya::pep::DecisionKind::Permit) out.kind = "permit";
+  else if (decision.kind == iya::pep::DecisionKind::Deny) out.kind = "deny";
+  else out.kind = "unavailable";
+  out.why = decision.why;
+  out.http_status = decision.HttpStatus();
+  out.permit = decision.IsPermit();
+  return out;
+}
+
+iya::pep::J ToPep(const J &doc) {
+  try {
+    return iya::pep::Parse(Stringify(doc));
+  } catch (const std::exception &) {
+    return iya::pep::J::obj();
+  }
+}
+
+}  // namespace
+
+PepDecision RelyingParty::Decide(const Login &login, const std::string &action, const std::string &resource_type,
+                                 const std::string &resource_id, const std::string &userinfo_json) {
+  if (!impl_->pep) {
+    PepDecision out;
+    out.kind = "unavailable";
+    out.why = "no pep section is configured";
+    out.http_status = 403;
+    out.permit = false;
+    return out;
+  }
+  std::string id = SubjectIdOf(login);
+  if (id.empty()) {
+    PepDecision out;
+    out.kind = "deny";
+    out.why = "no signed-in session";
+    out.http_status = 403;
+    out.permit = false;
+    return out;
+  }
+  J props = ClaimsOf(login);
+  if (!userinfo_json.empty()) {
+    try {
+      J extra = Parse(userinfo_json);
+      if (extra.type == JType::Object) {
+        for (const auto &kv : extra.o) props.set(kv.first, kv.second);
+      }
+    } catch (const std::exception &) {
+    }
+  }
+  iya::pep::Subject subject = iya::pep::Subject::User(id, ToPep(props));
+  iya::pep::Access access = iya::pep::Access::Of(action, resource_type, resource_id);
+  return FromDecision(impl_->pep->pep.Decide(subject, access));
+}
+
+bool RelyingParty::has_pep() const { return impl_->pep != nullptr; }
+
+std::string RelyingParty::PepStatusJSON() const {
+  J doc = J::obj();
+  if (!impl_->pep) return Stringify(doc);
+  const iya::pep::PepConfig &cfg = impl_->pep->pep.Config();
+  iya::pep::Status status = impl_->pep->pep.GetStatus();
+  doc.set("name", J::str(status.name));
+  doc.set("mode", J::str(iya::pep::ModeName(status.mode)));
+  doc.set("application", J::str(status.application));
+  doc.set("clientId", J::str(cfg.client_id));
+  doc.set("registered", J::boolean(status.registered));
+  doc.set("running", J::boolean(status.running));
+  doc.set("holdsPolicy", J::boolean(status.holds_policy));
+  doc.set("policyCount", J::integer(static_cast<int64_t>(status.policy_count)));
+  doc.set("decisions", J::integer(static_cast<int64_t>(status.decisions)));
+  doc.set("allowed", J::integer(static_cast<int64_t>(status.allowed)));
+  doc.set("refused", J::integer(static_cast<int64_t>(status.refused)));
+  doc.set("unavailable", J::integer(static_cast<int64_t>(status.unavailable)));
+  doc.set("eventStream", J::str(iya::pep::EventStreamName(status.event_stream)));
+  doc.set("lastError", status.last_error.empty() ? J() : J::str(status.last_error));
+  doc.set("keyThumbprint", J::str(status.key_thumbprint));
+  doc.set("pdpUrl", J::str(status.pdp_url));
+  doc.set("protocolVersion", J::integer(status.protocol_version));
+  doc.set("signals", J::boolean(cfg.signals));
+  doc.set("pollIntervalMs", J::integer(static_cast<int64_t>(cfg.poll_interval_ms)));
+  doc.set("fallbackPollMs", J::integer(static_cast<int64_t>(cfg.fallback_poll_ms)));
+  doc.set("heartbeatIntervalMs", J::integer(static_cast<int64_t>(cfg.heartbeat_interval_ms)));
+  doc.set("decisionRecords", J::boolean(cfg.decision_records));
+  doc.set("permitCacheMs", J::integer(static_cast<int64_t>(cfg.permit_cache_ms)));
+  doc.set("timeoutMs", J::integer(static_cast<int64_t>(cfg.timeout_ms)));
+  doc.set("tlsCaSet", J::boolean(cfg.tls_ca.find("-----BEGIN") != std::string::npos));
+  return Stringify(doc);
+}
+
+bool RelyingParty::add_subjects() const {
+  const J *ssf = impl_->config.find("ssf");
+  if (!ssf || ssf->type != JType::Object) return true;
+  const J *add = ssf->find("addSubjects");
+  if (add && add->type == JType::Bool) return add->b;
+  return true;
+}
+
+bool RelyingParty::PepWantsEvents() const {
+  if (!impl_->pep) return false;
+  const iya::pep::PepConfig &cfg = impl_->pep->pep.Config();
+  return cfg.mode == iya::pep::Mode::Local || cfg.permit_cache_ms > 0;
+}
+
+bool RelyingParty::PepUsesSignals() const {
+  return impl_->pep && impl_->pep->pep.Config().signals;
+}
+
+std::string RelyingParty::PepApplication() const {
+  if (!impl_->pep) return {};
+  return impl_->pep->pep.Config().application;
+}
+
+void RelyingParty::ReportPepStream(const std::string &state) {
+  if (!impl_->pep || !PepUsesSignals() || !PepWantsEvents()) return;
+  iya::pep::EventStream next = iya::pep::EventStream::None;
+  if (state == "requested") next = iya::pep::EventStream::Requested;
+  else if (state == "excluded") next = iya::pep::EventStream::Excluded;
+  else if (state == "down") next = iya::pep::EventStream::Down;
+  else if (state == "none") next = iya::pep::EventStream::None;
+  else return;
+  impl_->pep->pep.SetEventStream(next);
+}
+
+void RelyingParty::OnPepPolicy(const std::string &event_json) {
+  if (!impl_->pep || !PepWantsEvents()) return;
+  try {
+    iya::pep::J doc = iya::pep::Parse(event_json.empty() ? "{}" : event_json);
+    impl_->pep->pep.OnPolicyEvent(doc);
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "ssf: pep policy event: %s\n", e.what());
+  }
+}
+
 SignalsReceiver::Options SignalsOptionsFor(RelyingParty &rp, const std::string &scope_in) {
   std::string scope = scope_in.empty() ? "ssf.manage" : scope_in;
   SignalsReceiver::Options opts;
@@ -1672,6 +1848,7 @@ SignalsReceiver::Options SignalsOptionsFor(RelyingParty &rp, const std::string &
   };
   opts.tls_ca = rp.tls_ca();
   opts.poll_interval_ms = rp.poll_interval_ms();
+  opts.relying_party = &rp;
   return opts;
 }
 
