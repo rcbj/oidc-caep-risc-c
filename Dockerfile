@@ -1,6 +1,9 @@
-# `docker build --target test .` runs the suite in this image.
+# `docker build --target test .` runs the suite in this image, then the same
+# suite built with ThreadSanitizer (tests/tsan.sh). TSAN=required (CI) fails the
+# build where TSan cannot run; the default skips it out loud.
 # The demo image below does not run it.
 FROM debian:bookworm AS test
+ARG TSAN=auto
 # python3 and openssl run scripts/trust_chain.py in tests/trust.c.
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake pkg-config libssl-dev ca-certificates git python3 openssl && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
@@ -15,6 +18,12 @@ COPY scripts scripts
 COPY demo/main.cpp demo/main.cpp
 # With the embedded PEP (IYA_OIDC_PEP=ON, the default): every PEP test runs.
 RUN cmake -S . -B /tmp/build -DCMAKE_BUILD_TYPE=Release -DIYA_OIDC_PEP=ON && cmake --build /tmp/build && ctest --test-dir /tmp/build --output-on-failure
+# The same suite (with the PEP and the concurrency_* cases) under ThreadSanitizer.
+RUN cmake -S . -B /tmp/build-tsan -DCMAKE_BUILD_TYPE=Debug -DIYA_OIDC_PEP=ON \
+      "-DCMAKE_C_FLAGS=-fsanitize=thread -g -O1" "-DCMAKE_CXX_FLAGS=-fsanitize=thread -g -O1" \
+      -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread -DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=thread \
+    && cmake --build /tmp/build-tsan \
+    && TSAN=$TSAN sh tests/tsan.sh /tmp/build-tsan
 # The installed package, static and shared, consumed through find_package.
 RUN sh tests/package/check.sh iya_oidc iya_oidc IYA_OIDC /tmp/build
 # Without it (IYA_OIDC_PEP=OFF): nothing of iya-pep is fetched or built, the

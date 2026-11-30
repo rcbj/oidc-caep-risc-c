@@ -36,7 +36,7 @@ if(IYA_OIDC_PEP)
   include(FetchContent)
   FetchContent_Declare(iya_pep
     GIT_REPOSITORY https://github.com/rcbj/iya-pep-c.git
-    GIT_TAG eb8d751db27bb3b6d5bc244e2be7f57440a73209)
+    GIT_TAG 9050f9d652d465f3ec4d49af4bf5344376c20e5a)
   set(IYA_PEP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
   FetchContent_MakeAvailable(iya_pep)
 endif()
@@ -156,6 +156,33 @@ foreach(name ${IYA_TRUST_TESTS})
   set_tests_properties(${name} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 180)
 endforeach()
 add_test(NAME CppSmoke COMMAND oidc_cpp_smoke)
+# The concurrency suite (tests/concurrency_tests.cpp): threads released together,
+# many rounds, each case a few seconds. The demo case starts the demo binary.
+if(TARGET oidc_tests)
+  add_executable(oidc_concurrency_tests tests/concurrency_tests.cpp tests/stub.cpp)
+  target_include_directories(oidc_concurrency_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  target_link_libraries(oidc_concurrency_tests PRIVATE iya_oidc Threads::Threads)
+  set(IYA_CONCURRENCY_TESTS
+    concurrency_MultipleUsersSignIn
+    concurrency_CallbackAcceptedOnce
+    concurrency_OneRefreshPerSession
+    concurrency_SessionsRefreshInParallel
+    concurrency_SignOutDuringRefresh
+    concurrency_JwksFetchedOnce
+    concurrency_SessionStoreUnderLoad
+    concurrency_TrackUntrackKeepsSubjects
+    concurrency_RevocationEndsOnlyThatPerson
+    concurrency_StopWaitsForCallbacks
+    concurrency_CApiGettersAreStable
+  )
+  foreach(name ${IYA_CONCURRENCY_TESTS})
+    add_test(NAME ${name} COMMAND oidc_concurrency_tests ${name})
+    set_tests_properties(${name} PROPERTIES TIMEOUT 120)
+  endforeach()
+  add_test(NAME concurrency_DemoServesUsersConcurrently
+           COMMAND oidc_concurrency_tests concurrency_DemoServesUsersConcurrently $<TARGET_FILE:oidc-caep-risc-demo>)
+  set_tests_properties(concurrency_DemoServesUsersConcurrently PROPERTIES TIMEOUT 120)
+endif()
 if(IYA_OIDC_PEP)
   add_executable(oidc_pep_tests tests/pep_tests.cpp)
   target_include_directories(oidc_pep_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

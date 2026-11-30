@@ -228,7 +228,10 @@ class RelyingParty {
 
   // A valid access token for a session: the cached one while it has more than
   // 30 seconds left, otherwise one from the refresh token (the cache is updated).
-  // A failed refresh removes the entry and throws.
+  // A failed refresh removes the entry and throws. One refresh per session is
+  // in flight in this process (other sessions refresh in parallel); a
+  // RemoveSession while it runs wins, and the refresh throws instead of putting
+  // the session back. Store methods must not call back into this object.
   Access SessionAccessToken(const std::string &session_id);
   void RemoveSession(const std::string &session_id);
   void SetSessionStore(std::shared_ptr<SessionStore> store);
@@ -319,7 +322,14 @@ class SignalsReceiver {
 
   void On(const std::string &event_type, std::function<void(const SignalEvent &)> handler);
   void Start();
+  // Returns only after every poll under way (the background one and any
+  // PollOnce) has finished and its callbacks have returned: no callback runs
+  // after Stop. Called from inside a callback it waits for every poll but its
+  // own. After Stop, callbacks run only inside a PollOnce the application
+  // calls itself, on its thread (polling by hand after Stop is supported).
   void Stop();
+  // One poll in flight: a caller that finds one running waits for it and takes
+  // its result. Must not be called from inside a callback of this receiver.
   bool PollOnce();
   void Track(const std::string &local_id, const std::string &person, const std::string &email,
              const std::string &idp_session);

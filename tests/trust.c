@@ -25,6 +25,7 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
+#include <stdatomic.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -150,7 +151,7 @@ typedef struct TlsServer {
   int port;
   int publish;  // answer GET /tls/server-certificate
   const char *chain_pem;
-  volatile int stop;
+  atomic_int stop;  // read by the server thread while tls_close sets it
   pthread_t thread;
 } TlsServer;
 
@@ -225,7 +226,7 @@ static void serve_one(TlsServer *s, int fd) {
 
 static void *serve_loop(void *arg) {
   TlsServer *s = arg;
-  while (!s->stop) {
+  while (!atomic_load(&s->stop)) {
     struct pollfd pfd = {s->fd, POLLIN, 0};
     if (poll(&pfd, 1, 100) <= 0) continue;
     int fd = accept(s->fd, NULL, NULL);
@@ -239,6 +240,7 @@ static void *serve_loop(void *arg) {
 static TlsServer *tls_serve_as(X509 *leaf, EVP_PKEY *leaf_key, X509 **extra, int extra_count, const char *published,
                                int publish) {
   TlsServer *s = calloc(1, sizeof *s);
+  atomic_init(&s->stop, 0);
   s->ctx = SSL_CTX_new(TLS_server_method());
   if (SSL_CTX_use_certificate(s->ctx, leaf) != 1 || SSL_CTX_use_PrivateKey(s->ctx, leaf_key) != 1) return NULL;
   for (int i = 0; i < extra_count; i++) SSL_CTX_add1_chain_cert(s->ctx, extra[i]);
@@ -266,7 +268,7 @@ static TlsServer *tls_serve(Chain *c, int publish) {
 }
 
 static void tls_close(TlsServer *s) {
-  s->stop = 1;
+  atomic_store(&s->stop, 1);
   pthread_join(s->thread, NULL);
   close(s->fd);
   SSL_CTX_free(s->ctx);

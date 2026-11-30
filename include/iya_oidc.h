@@ -167,7 +167,9 @@ int iya_oidc_set_session_store(iya_oidc_rp *rp, const iya_oidc_session_store *st
 int iya_oidc_resource_request(iya_oidc_rp *rp, const char *method, const char *url, const char *access_token,
                               const char *body, const char *content_type, int *status, char **response_body,
                               iya_oidc_error *err);
-/* 1 when this relying party sends DPoP proofs; the thumbprint of its DPoP key, or "". */
+/* 1 when this relying party sends DPoP proofs; the thumbprint of its DPoP key, or "".
+   The thumbprint is fixed when the handle is made: the pointer stays valid, and
+   unchanged, until iya_oidc_rp_free, and any thread may read it. */
 int iya_oidc_dpop(const iya_oidc_rp *rp);
 const char *iya_oidc_dpop_jkt(const iya_oidc_rp *rp);
 
@@ -213,11 +215,18 @@ int iya_oidc_receiver_create(const iya_oidc_receiver_options *options, iya_oidc_
 int iya_oidc_receiver_on(iya_oidc_receiver *rx, const char *event_type, iya_oidc_on_event_fn fn, void *user,
                          iya_oidc_error *err);
 int iya_oidc_receiver_start(iya_oidc_receiver *rx, iya_oidc_error *err);
+/* Stop returns only after every poll under way (the background one and any
+   iya_oidc_receiver_poll_once) has finished and its callbacks have returned; no
+   background callback runs after it. A later iya_oidc_receiver_poll_once still
+   polls, and runs its callbacks on the calling thread before it returns. */
 void iya_oidc_receiver_stop(iya_oidc_receiver *rx);
 int iya_oidc_receiver_poll_once(iya_oidc_receiver *rx, int *more, iya_oidc_error *err);
 int iya_oidc_receiver_track(iya_oidc_receiver *rx, const char *local_id, const char *person, const char *email,
                             const char *idp_session, iya_oidc_error *err);
 int iya_oidc_receiver_verify(iya_oidc_receiver *rx, const char *state, iya_oidc_error *err);
+/* The stream id, or "" before the receiver started. The pointer stays valid,
+   and its text unchanged, until iya_oidc_receiver_free (a later call may return
+   a different pointer when the stream changed); any thread may call it. */
 const char *iya_oidc_receiver_stream_id(iya_oidc_receiver *rx);
 void iya_oidc_receiver_free(iya_oidc_receiver *rx);
 

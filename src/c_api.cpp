@@ -9,9 +9,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <list>
 #include <sstream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -96,6 +98,8 @@ void FillDecision(const iya::PepDecision &decision, iya_oidc_decision *out, bool
 
 struct RpWrap {
   std::unique_ptr<iya::RelyingParty> rp;
+  // Set once when the handle is made and never written again, so
+  // iya_oidc_dpop_jkt hands out a pointer every thread may read.
   std::string jkt;
 };
 
@@ -195,7 +199,11 @@ struct EventSink {
 struct RxWrap {
   std::unique_ptr<iya::SignalsReceiver> rx;
   iya::RelyingParty *rp = nullptr;
-  std::string stream_id;
+  // Every stream id iya_oidc_receiver_stream_id has handed out, each kept
+  // unchanged until the handle is freed, so a pointer one thread holds is never
+  // rewritten by another thread's call.
+  std::mutex ids_mu;
+  std::list<std::string> stream_ids;
   iya_oidc_on_end_fn on_end = nullptr;
   void *on_end_user = nullptr;
   std::vector<EventSink> sinks;
@@ -288,6 +296,7 @@ int iya_oidc_create(const char *config_json, iya_oidc_rp **out, iya_oidc_error *
     if (out) {
       auto *wrap = new RpWrap();
       wrap->rp = std::move(rp);
+      wrap->jkt = wrap->rp->dpop_jkt();
       *out = reinterpret_cast<iya_oidc_rp *>(wrap);
     }
     return IYA_OIDC_OK;
@@ -304,6 +313,7 @@ int iya_oidc_open_file(const char *path, iya_oidc_rp **out, iya_oidc_error *err)
     if (out) {
       auto *wrap = new RpWrap();
       wrap->rp = std::move(rp);
+      wrap->jkt = wrap->rp->dpop_jkt();
       *out = reinterpret_cast<iya_oidc_rp *>(wrap);
     }
     return IYA_OIDC_OK;
@@ -713,9 +723,8 @@ int iya_oidc_dpop(const iya_oidc_rp *rp) {
 }
 
 const char *iya_oidc_dpop_jkt(const iya_oidc_rp *rp) {
-  auto *wrap = reinterpret_cast<RpWrap *>(const_cast<iya_oidc_rp *>(rp));
+  auto *wrap = reinterpret_cast<const RpWrap *>(rp);
   if (!wrap || !wrap->rp) return "";
-  wrap->jkt = wrap->rp->dpop_jkt();
   return wrap->jkt.c_str();
 }
 
@@ -879,7 +888,6 @@ int iya_oidc_receiver_start(iya_oidc_receiver *rx, iya_oidc_error *err) {
       return FailOidc(err, e);
     }
     box->rx->Start();
-    box->stream_id = box->rx->stream_id();
     return IYA_OIDC_OK;
   } catch (const iya::OidcError &e) {
     return FailOidc(err, e);
@@ -946,9 +954,13 @@ int iya_oidc_receiver_verify(iya_oidc_receiver *rx, const char *state, iya_oidc_
 
 const char *iya_oidc_receiver_stream_id(iya_oidc_receiver *rx) {
   auto *box = reinterpret_cast<RxWrap *>(rx);
-  if (!box) return "";
-  if (box->rx) box->stream_id = box->rx->stream_id();
-  return box->stream_id.c_str();
+  if (!box || !box->rx) return "";
+  std::string id = box->rx->stream_id();
+  std::lock_guard<std::mutex> lock(box->ids_mu);
+  for (const auto &kept : box->stream_ids)
+    if (kept == id) return kept.c_str();
+  box->stream_ids.push_back(std::move(id));
+  return box->stream_ids.back().c_str();
 }
 
 void iya_oidc_receiver_free(iya_oidc_receiver *rx) { delete reinterpret_cast<RxWrap *>(rx); }
