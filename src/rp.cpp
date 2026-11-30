@@ -915,6 +915,18 @@ SessionTokens TokensOf(const Login &login) {
   return tokens;
 }
 
+// One per session while a refresh or a sign-out of it is under way.
+// refresh: one refresh of this session at a time (other sessions refresh in
+// parallel), so a rotated refresh token is not spent twice. state: a store read
+// that starts a refresh, the write that ends it, and a sign-out are one at a
+// time, and removals counts the sign-outs, so a refresh that a sign-out
+// overtook does not put the session back.
+struct SessionSlot {
+  std::mutex refresh;
+  std::mutex state;
+  uint64_t removals = 0;
+};
+
 }  // namespace
 
 struct RelyingParty::Impl {
@@ -935,7 +947,9 @@ struct RelyingParty::Impl {
   double cc_until = 0;
   bool cc_set = false;
   std::shared_ptr<SessionStore> sessions = std::make_shared<MemorySessionStore>();
-  std::mutex refresh_mu;
+  KeyedSlots<SessionSlot> session_slots;
+  // One JWKS fetch in flight; callers that arrive meanwhile take its result.
+  SingleFlight<std::vector<J>> jwks_flight;
   std::unique_ptr<PepBox> pep;
 
   ~Impl() {
@@ -955,11 +969,13 @@ struct RelyingParty::Impl {
       std::lock_guard<std::mutex> lock(mu);
       if (!force && jwks_set) return jwks;
     }
-    auto fetched = FetchJWKS(Sprint(metadata.find("jwks_uri")), Ca());
-    std::lock_guard<std::mutex> lock(mu);
-    jwks = fetched;
-    jwks_set = true;
-    return jwks;
+    return jwks_flight.Do([this] {
+      auto fetched = FetchJWKS(Sprint(metadata.find("jwks_uri")), Ca());
+      std::lock_guard<std::mutex> lock(mu);
+      jwks = fetched;
+      jwks_set = true;
+      return fetched;
+    });
   }
 
   Checks BuildChecks(const Checks &extra) {
@@ -1625,13 +1641,27 @@ Access RelyingParty::SessionAccessToken(const std::string &session_id) {
   if (!store->Get(session_id, tokens)) throw OidcError("validation", "there is no signed-in session " + session_id);
   Access access;
   if (fresh(tokens, access)) return access;
-  // One refresh at a time, so a rotated refresh token is not spent twice; a
-  // caller that waited finds the entry the first one wrote.
-  std::lock_guard<std::mutex> lock(impl_->refresh_mu);
-  if (!store->Get(session_id, tokens)) throw OidcError("validation", "there is no signed-in session " + session_id);
+  // One refresh of this session at a time, so a rotated refresh token is not
+  // spent twice; a caller that waited finds the entry the first one wrote.
+  // Other sessions refresh in parallel.
+  KeyedSlots<SessionSlot>::Hold slot(impl_->session_slots, session_id);
+  std::lock_guard<std::mutex> one(slot->refresh);
+  uint64_t removals = 0;
+  bool present = false;
+  {
+    std::lock_guard<std::mutex> lock(slot->state);
+    removals = slot->removals;
+    present = store->Get(session_id, tokens);
+  }
+  if (!present) throw OidcError("validation", "there is no signed-in session " + session_id);
   if (fresh(tokens, access)) return access;
+  // Removes the entry this refresh read, unless a sign-out already did.
+  auto drop = [&] {
+    std::lock_guard<std::mutex> lock(slot->state);
+    if (slot->removals == removals) store->Remove(session_id);
+  };
   if (tokens.refresh_token.empty()) {
-    store->Remove(session_id);
+    drop();
     throw OidcError("protocol", "the session's access token expired and there is no refresh token", "invalid_grant");
   }
   Login previous;
@@ -1643,10 +1673,16 @@ Access RelyingParty::SessionAccessToken(const std::string &session_id) {
   try {
     renewed = Refresh(tokens.refresh_token, "", &previous);
   } catch (...) {
-    store->Remove(session_id);
+    drop();
     throw;
   }
-  store->Put(session_id, TokensOf(renewed));
+  {
+    // A sign-out while the refresh ran wins: the session stays removed.
+    std::lock_guard<std::mutex> lock(slot->state);
+    if (slot->removals != removals)
+      throw OidcError("validation", "the session " + session_id + " was signed out while its token was refreshed");
+    store->Put(session_id, TokensOf(renewed));
+  }
   access.access_token = renewed.access_token;
   access.token_type = renewed.token_type;
   access.scope = renewed.scope;
@@ -1657,6 +1693,9 @@ Access RelyingParty::SessionAccessToken(const std::string &session_id) {
 
 void RelyingParty::RemoveSession(const std::string &session_id) {
   if (session_id.empty()) return;
+  KeyedSlots<SessionSlot>::Hold slot(impl_->session_slots, session_id);
+  std::lock_guard<std::mutex> lock(slot->state);
+  slot->removals++;
   impl_->Sessions()->Remove(session_id);
 }
 

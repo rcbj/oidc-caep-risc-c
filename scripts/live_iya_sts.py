@@ -10,8 +10,9 @@ credential-change and a session-revoked event, and requires the demo's
 /live-status to show both. The second one also ends the local session.
 
 The demo records every accepted event for GET /live-status. When a
-session-revoked event matches no tracked session, the demo (RememberLiveEvent in
-demo/main.cpp, not the library) ends its one local session and untracks it.
+session-revoked event names a provider session no tracked session has, the demo
+(RememberLiveEvent in demo/main.cpp, not the library) ends the local sessions of
+the person or email the event names, and only those.
 
 The unit suite stays `docker build --target test`. This file is the live half.
 It uses the host's Python and Docker. The demo runs in a container.

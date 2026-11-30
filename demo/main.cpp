@@ -15,7 +15,10 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <sys/time.h>
+
 #include <cctype>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -439,11 +442,11 @@ struct App {
       receiver = iya::SignalsReceiver::New(
           party->ssf_transmitter(),
           [this, party](const std::vector<std::string> &ids, const iya::SignalEvent &) {
-            std::lock_guard<std::mutex> lock(mu);
-            for (const auto &id : ids) {
-              sessions.erase(id);
-              party->RemoveSession(id);
+            {
+              std::lock_guard<std::mutex> lock(mu);
+              for (const auto &id : ids) sessions.erase(id);
             }
+            for (const auto &id : ids) party->RemoveSession(id);
           },
           opts);
       receiver->On("*", [this](const iya::SignalEvent &event) { RememberLiveEvent(event); });
@@ -456,18 +459,44 @@ struct App {
     }
   }
 
-  // Records an accepted event for /live-status. The receiver ends a session only
-  // when the event names one it tracks. A session-revoked that matched none
-  // leaves this demo's one login in place, so the demo (not the library) ends
-  // that one local session and untracks it.
+  // Records an accepted event for /live-status (every signed-in user sees every
+  // event). The receiver ends a session only when the event names one it
+  // tracks; a session-revoked whose provider session matched none (iya-sts
+  // names its own session id) is matched here on the person or the email the
+  // event names, and ends only those people's sessions, never anyone else's.
+  // The receiver calls this on its poll thread; Untrack and RemoveSession run
+  // after mu is released, since Untrack may call the transmitter.
   void RememberLiveEvent(const iya::SignalEvent &event) {
-    std::lock_guard<std::mutex> lock(mu);
-    events.push_back(LiveEvent{event.type, event.jti});
-    if (event.type != kSessionRevoked || !event.sessions.empty() || sessions.size() != 1) return;
-    std::string sid = sessions.begin()->first;
-    sessions.clear();
-    if (receiver) receiver->Untrack(sid);
-    if (rp) rp->RemoveSession(sid);
+    std::vector<std::string> ended;
+    iya::SignalsReceiver *rx = nullptr;
+    iya::RelyingParty *party = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      events.push_back(LiveEvent{event.type, event.jti});
+      if (event.type != kSessionRevoked || !event.sessions.empty()) return;
+      auto person = event.subject.find("person");
+      auto email = event.subject.find("email");
+      std::string want_person = person == event.subject.end() ? std::string() : person->second;
+      std::string want_email = email == event.subject.end() ? std::string() : Lower(email->second);
+      if (want_person.empty() && want_email.empty()) return;
+      for (auto it = sessions.begin(); it != sessions.end();) {
+        const iya::Login &who = it->second.login;
+        bool match = (!want_person.empty() && who.subject == want_person) ||
+                     (!want_email.empty() && !who.email.empty() && Lower(who.email) == want_email);
+        if (match) {
+          ended.push_back(it->first);
+          it = sessions.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      rx = receiver.get();
+      party = rp.get();
+    }
+    for (const auto &sid : ended) {
+      if (rx) rx->Untrack(sid);
+      if (party) party->RemoveSession(sid);
+    }
   }
 
   // Asks UserInfo and keeps the document on the session. A failure leaves the last one.
@@ -601,9 +630,14 @@ struct App {
       } catch (const std::exception &e) {
         // No entry, or the refresh failed: the session is over.
         std::fprintf(stderr, "session: %s\n", e.what());
-        std::lock_guard<std::mutex> lock(mu);
-        sessions.erase(sid);
-        if (receiver) receiver->Untrack(sid);
+        iya::SignalsReceiver *rx = nullptr;
+        {
+          std::lock_guard<std::mutex> lock(mu);
+          sessions.erase(sid);
+          rx = receiver.get();
+        }
+        // Untrack may call the transmitter: never under mu.
+        if (rx) rx->Untrack(sid);
         sid.clear();
       }
       if (have) {
@@ -723,7 +757,26 @@ struct App {
         stored.expires = iya::NowSec() + 8 * 3600;
         sessions[sid] = stored;
       }
-      if (receiver) receiver->Track(sid, login.subject, login.email, login.sid);
+      iya::SignalsReceiver *rx = nullptr;
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        rx = receiver.get();
+      }
+      if (rx) rx->Track(sid, login.subject, login.email, login.sid);
+      // A new sign-in in a browser that was already signed in replaces its
+      // session: the old one is ended here, not left behind without a cookie.
+      std::string previous = CookieValue(req, kSession);
+      if (!previous.empty() && previous != sid) {
+        bool had = false;
+        {
+          std::lock_guard<std::mutex> lock(mu);
+          had = sessions.erase(previous) > 0;
+        }
+        if (had) {
+          if (rx) rx->Untrack(previous);
+          party->RemoveSession(previous);
+        }
+      }
       Redirect(fd, 303, "/", {clear, Cookie(kSession, sid, "/", 8 * 3600)});
     } catch (const iya::OidcError &e) {
       std::string what = e.code + ": " + e.what();
@@ -742,10 +795,17 @@ struct App {
   void Logout(int fd, const Req &req) {
     std::string sid = CookieValue(req, kSession);
     if (!sid.empty()) {
-      std::lock_guard<std::mutex> lock(mu);
-      sessions.erase(sid);
-      if (receiver) receiver->Untrack(sid);
-      if (rp) rp->RemoveSession(sid);
+      iya::SignalsReceiver *rx = nullptr;
+      iya::RelyingParty *party = nullptr;
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        sessions.erase(sid);
+        rx = receiver.get();
+        party = rp.get();
+      }
+      // Untrack may call the transmitter: never under mu.
+      if (rx) rx->Untrack(sid);
+      if (party) party->RemoveSession(sid);
     }
     Redirect(fd, 303, "/", {Cookie(kSession, "", "/", 0)});
   }
@@ -927,14 +987,38 @@ int main(int argc, char **argv) {
   }
   std::printf("oidc-caep-risc-c demo on port %d\n", port);
   std::fflush(stdout);
+  // Requests are served concurrently, one thread per connection, at most
+  // kMaxConnections at once: accept waits for a slot rather than starting an
+  // unbounded number of threads. A client that stops sending or reading is
+  // dropped after kIoTimeoutSec, so it cannot hold a slot for ever.
+  const int kMaxConnections = 64;
+  const int kIoTimeoutSec = 15;
+  std::mutex slots_mu;
+  std::condition_variable slots_cv;
+  int in_use = 0;
   while (true) {
+    {
+      std::unique_lock<std::mutex> lock(slots_mu);
+      slots_cv.wait(lock, [&] { return in_use < kMaxConnections; });
+    }
     int client = accept(fd, nullptr, nullptr);
     if (client < 0) continue;
     setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    std::thread([client, &app] {
+    timeval tv{};
+    tv.tv_sec = kIoTimeoutSec;
+    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    {
+      std::lock_guard<std::mutex> lock(slots_mu);
+      in_use++;
+    }
+    std::thread([client, &app, &slots_mu, &slots_cv, &in_use] {
       Req req;
       if (ReadReq(client, req)) app.Route(client, req);
       ::close(client);
+      std::lock_guard<std::mutex> lock(slots_mu);
+      in_use--;
+      slots_cv.notify_one();
     }).detach();
   }
 }
