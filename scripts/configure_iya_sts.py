@@ -149,8 +149,8 @@ def usage():
                   $OIDC_DEMO_USER_PASSWORD, or one is generated and written to
                   demo/generated/<name>.password (mode 0600); only that path is printed. With that
                   variable set, an existing user's password is replaced.
-                  With --pep, the test user is given attr1=abc123 (the realm's custom attribute,
-                  defined with an admin:security token), which GET /attribute-protected is decided on.
+                  The test user is given attr1=abc123 (the realm's custom attribute, defined with
+                  an admin:security token), which GET /attribute-protected is decided on.
   --no-test-user  Do not create a test user.
   --pep [MODE]    Also set up the embedded PEP in this mode, local (the default: it caches
                   the application's policies and decides in process) or central: its service
@@ -406,6 +406,9 @@ def plan_for(files, base, test_user):
             "body": {"application": files["clientId"], "attribute": "appAllowedProtocol", "value": protocol},
         })
     for attribute, raw in fields.items():
+        if attribute == "oauthClientId":
+            # The application's own name: already right on an existing one.
+            continue
         values = [str(item) for item in raw] if isinstance(raw, list) else [str(raw)]
         for value in values:
             calls.append({
@@ -450,6 +453,20 @@ def plan_for(files, base, test_user):
                 "why": f"put {test_user} in {role['group']}",
                 "body": {"group": role["group"], "member": test_user},
             })
+        calls.append({
+            "method": "POST",
+            "path": f"{base}/admin-api/policies/define-person-attribute",
+            "when": "attribute",
+            "why": f"define the realm's custom attribute {TEST_ATTRIBUTE} (unless it is defined)",
+            "body": {"name": TEST_ATTRIBUTE, "label": "Attribute 1", "syntax": "string", "multiValued": False},
+        })
+        calls.append({
+            "method": "POST",
+            "path": f"{base}/admin-api/users/set-attribute",
+            "when": "attribute",
+            "why": f"give {test_user} {TEST_ATTRIBUTE}={TEST_ATTRIBUTE_VALUE}",
+            "body": {"user": test_user, "attribute": TEST_ATTRIBUTE, "value": TEST_ATTRIBUTE_VALUE},
+        })
     return calls
 
 
@@ -534,7 +551,8 @@ def pep_plan(files, base, name, mode):
 
 def set_test_attribute(api, user):
     """Define attr1 with an admin:security token and set the test user's value.
-    A Security Administrator refusal is not fatal. Called only with --pep."""
+    A Security Administrator refusal is not fatal. Called for every test user,
+    with --pep or without, so a later --pep run finds the value in place."""
     try:
         defined = api("/policies/define-person-attribute", {
             "name": TEST_ATTRIBUTE, "label": "Attribute 1", "syntax": "string", "multiValued": False,
@@ -789,6 +807,12 @@ def main(argv=None):
                 continue
             added = api(call["path"][len(f"{base}/admin-api"):], call["body"])
             errors = " ".join(_errors_of(added["body"]))
+            if not added["body"].get("ok") and "not one of the" in errors and call["path"].endswith("/applications/add"):
+                # A single-valued attribute `add` does not take (such as
+                # oauthIdTokenSignedResponseAlg) is SET instead; without this a
+                # second run against the same iya-sts stopped here.
+                added = api("/applications/set", call["body"])
+                errors = " ".join(_errors_of(added["body"]))
             if not added["body"].get("ok") and "already" not in errors.lower():
                 raise RuntimeError(f"{call['why']}: refused: {json.dumps(added['body'])[:400]}")
     else:
@@ -840,8 +864,7 @@ def main(argv=None):
                 raise RuntimeError(f"adding {args['testUser']} to a group was refused: {json.dumps(added['body'])[:300]}")
             group = (call["body"] or {}).get("group")
             print(f"{args['testUser']} {'was already' if added['body'].get('changed') is False else 'is now'} in {group}.")
-        if args["pep"]:
-            set_test_attribute(api, args["testUser"])
+        set_test_attribute(api, args["testUser"])
     if args["pep"]:
         setup_pep(api, files, args["config"], args["pepName"], args["pep"])
     print(f"client_id: {files['clientId']}")

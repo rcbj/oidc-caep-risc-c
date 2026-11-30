@@ -151,15 +151,46 @@ struct ResourceResponse {
   std::string header(const std::string &name) const;
 };
 
+// True when this build has the embedded PEP (the CMake option IYA_OIDC_PEP,
+// on by default). Without it a configuration carrying a pep section is
+// refused at load (OidcError "config").
+bool HasEmbeddedPep();
+
+// An obligation or an advice the PEP hands back with a Permit: the
+// Obligations Profile type (step-up, notification, ...) or custom, and its
+// properties as a JSON object.
+struct PepObligation {
+  std::string id;
+  std::string type;
+  std::string properties_json = "{}";
+};
+
+// What the signed-in person wants to do, to what. The *_json members are
+// JSON objects ("" is {}): AuthZEN action and resource properties, and
+// further context. The PEP's own context members (application,
+// supported_obligations) are overwritten.
+struct PepAccess {
+  std::string action;
+  std::string resource_type;
+  std::string resource_id;
+  std::string action_properties_json;
+  std::string resource_properties_json;
+  std::string context_json;
+};
+
 // The answer of the embedded PEP. http_status is 200 only for a Permit.
 // kind is permit, deny, or unavailable. A missing pep section is Unavailable
 // ("no pep section is configured") and does not throw. No signed-in subject
-// is Deny ("no signed-in session") and the PDP is not asked.
+// is Deny ("no signed-in session") and the PDP is not asked. A Permit's
+// obligations must be discharged before the access is given; its advice may
+// be ignored.
 struct PepDecision {
   std::string kind;
   std::string why;
   int http_status = 403;
   bool permit = false;
+  std::vector<PepObligation> obligations;
+  std::vector<PepObligation> advice;
 };
 
 class RelyingParty {
@@ -186,6 +217,14 @@ class RelyingParty {
   // (from the ID token only), else preferred_username, else sub.
   PepDecision Decide(const Login &login, const std::string &action, const std::string &resource_type,
                      const std::string &resource_id, const std::string &userinfo_json = {});
+  // Decide with action and resource properties and context. A *_json member
+  // that is not a JSON object is OidcError("config").
+  PepDecision Decide(const Login &login, const PepAccess &access, const std::string &userinfo_json = {});
+  // Decide for the sign-in kept under session_id in the session token cache.
+  // A session that ended (signed out, expired, removed by a CAEP
+  // session-revoked) is Deny ("no signed-in session") and the PEP is not asked.
+  PepDecision DecideSession(const std::string &session_id, const PepAccess &access,
+                            const std::string &userinfo_json = {});
 
   // A valid access token for a session: the cached one while it has more than
   // 30 seconds left, otherwise one from the refresh token (the cache is updated).
@@ -226,7 +265,8 @@ class RelyingParty {
   bool PepUsesSignals() const;
   std::string PepApplication() const;
   // "requested", "excluded", "down", or "none". No change unless the PEP
-  // wants events and its signals are on; otherwise it keeps polling.
+  // wants events (local, or central with a Permit cache), whatever its
+  // signals flag says; the PEP polls while the stream is down or none.
   void ReportPepStream(const std::string &state);
   // The inner event object. A failure is logged and does not throw.
   void OnPepPolicy(const std::string &event_json);
@@ -266,6 +306,9 @@ class SignalsReceiver {
     // receiver also asks for pep-policies-changed and adds subjects.
     // The relying party must outlive the receiver.
     RelyingParty *relying_party = nullptr;
+    // Add Subject and Remove Subject (SSF 1.0 8.1.3.2, 8.1.3.3). Default on;
+    // a relying party whose ssf.addSubjects is false turns it off too.
+    bool add_subjects = true;
   };
 
   ~SignalsReceiver();

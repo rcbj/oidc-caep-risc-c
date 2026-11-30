@@ -21,10 +21,14 @@ class IyaOidcCaepRiscConan(ConanFile):
     options = {
         "shared": [True, False],
         "fPIC": [True, False],
+        # The embedded iya-sts PEP (iya-pep-c at the commit CMakeLists.txt pins).
+        # False builds the library without it; a pep section is then refused.
+        "pep": [True, False],
     }
     default_options = {
         "shared": False,
         "fPIC": True,
+        "pep": True,
     }
     implements = ["auto_shared_fpic"]
 
@@ -50,6 +54,7 @@ class IyaOidcCaepRiscConan(ConanFile):
         tc = CMakeToolchain(self)
         tc.cache_variables["IYA_OIDC_BUILD_TESTS"] = False
         tc.cache_variables["IYA_OIDC_BUILD_PROGRAMS"] = False
+        tc.cache_variables["IYA_OIDC_PEP"] = bool(self.options.pep)
         tc.generate()
         CMakeDeps(self).generate()
 
@@ -67,7 +72,8 @@ class IyaOidcCaepRiscConan(ConanFile):
     def package_info(self):
         self.cpp_info.set_property("cmake_file_name", "iya_oidc")
         self.cpp_info.set_property("cmake_target_name", "iya::oidc")
-        self.cpp_info.libs = ["iya_oidc"]
+        # libiya_pep is installed beside libiya_oidc, which links it.
+        self.cpp_info.libs = ["iya_oidc", "iya_pep"] if self.options.pep else ["iya_oidc"]
         if self.settings.os in ["Linux", "FreeBSD"]:
             self.cpp_info.system_libs.append("pthread")
         if not self.options.shared:

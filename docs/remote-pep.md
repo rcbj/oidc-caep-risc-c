@@ -9,7 +9,7 @@ This library can ask iya-sts whether a signed-in person may do something to a re
 
 The PEP never permits by default. A decision is a Permit, a Deny, or Unavailable. Unavailable (no policy held yet, iya-sts unreachable, a bad answer, an engine fault) is a refusal. `http_status` is 200 only for a Permit and 403 for anything else. `Decide` does not throw for a PEP failure. With no `pep` section it returns Unavailable, `no pep section is configured`. A config error (a bad section, a shared key, a start that throws) is `OidcError` with code `config`.
 
-The section is off unless it is present. A section without `mode` is `local`. This library always links `iya::pep`. It does not reimplement thumbprints, registration, policy pull, or the decision engine.
+The section is off unless it is present. A section without `mode` is `local`. The PEP is optional at build time (the CMake option `IYA_OIDC_PEP`, below). This library does not reimplement thumbprints, registration, policy pull, or the decision engine.
 
 ## Choosing a mode
 
@@ -82,9 +82,14 @@ If the application restricts its streams with `ssfAllowedEvents`, add `urn:iya:s
 
 ## The dependency
 
-`CMakeLists.txt` fetches [`iya-pep-c`](https://github.com/rcbj/iya-pep-c) with `FetchContent` at commit `c4f2c3adbd704d3c5d567cecc4e304d3b09dc622` (a `GIT_TAG`, not a branch) and links `iya::pep` publicly. `IYA_PEP_BUILD_TESTS` is off. The Docker test stage and the demo build stage install `git` and `ca-certificates` so the clone works. A failed clone fails the build. The PEP tests in this library do not skip.
+The PEP is optional and pinned, as oidc-caep-risc-rust's optional `pep` feature is:
 
-`iya-pep-c` is not published yet. This library stays on `develop` until that package can be published. The installed CMake package finds `iya_pep` before it loads `iya::oidc`.
+- **The CMake option `IYA_OIDC_PEP`**, on by default. On, `CMakeLists.txt` fetches [`iya-pep-c`](https://github.com/rcbj/iya-pep-c) with `FetchContent` at commit `eb8d751db27bb3b6d5bc244e2be7f57440a73209` (a `GIT_TAG`, never a branch) and links `iya::pep` publicly, with `IYA_PEP_BUILD_TESTS` off. A failed clone fails the build. `-DIYA_OIDC_PEP=OFF` builds the library without it: nothing is fetched, no `libiya_pep` is built or installed, and the installed CMake package does not look for `iya_pep`.
+- **Without the PEP, a `pep` section is refused at load**: `RelyingParty::Create`, `FromFile`, `iya_oidc_create` and `iya_oidc_open_file` fail with code `config` and the message `pep is configured, and this build has no embedded PEP (build with -DIYA_OIDC_PEP=ON)`. `pep: null` is no section. Everything else works: `Decide` answers Unavailable (`no pep section is configured`), `PepStatusJSON()` is `{}`, and the receiver runs without the policy event. `iya::HasEmbeddedPep()` and `iya_oidc_pep_built()` say which build this is.
+- **Conan**: the option `pep` (default `True`) sets `IYA_OIDC_PEP`, and `cpp_info.libs` is `["iya_oidc", "iya_pep"]` when it is on and `["iya_oidc"]` when it is off: `conan create . -o "&:pep=False"`.
+- **The test and demo images build with the PEP.** The Docker test stage runs the whole suite with `IYA_OIDC_PEP=ON`, where every PEP test runs and none skips, then builds with `OFF`, runs the rest of the suite and `TestAPepSectionIsRefusedWithoutThePep`, and links an outside consumer against that install. The demo image is built with `ON`.
+
+`iya-pep-c` is not published yet. This library stays on `develop` until that package can be published. The installed CMake package finds `iya_pep` before it loads `iya::oidc` when it was built with the PEP.
 
 JSON members are camelCase. Unknown members are refused by `iya::pep::PepConfig::FromJson`. This library passes the section through.
 
@@ -116,19 +121,61 @@ JSON members are camelCase. Unknown members are refused by `iya::pep::PepConfig:
 | `tlsCa` | the library's PEM `tlsCa` | Copied only when the library's value contains `-----BEGIN` and the section names none. A path is not copied. |
 | `timeoutMs` | 10000 | Per request to iya-sts. Minimum 100. |
 
-`RelyingParty::Create` and `FromFile` build the PEP and call `Start()` after the DPoP key exists. `signals: false` on the library still allows a PEP. When `pep.signals` is false the PEP keeps polling: its stream state stays `none` even if the receiver is running. The receiver still asks for the policy event and still adds subjects when the PEP wants events (`local`, or `central` with `permitCacheMs` greater than 0). Stream-state reporting (`requested`, `excluded`, `down`) happens only when `pep.signals` is true.
+`RelyingParty::Create` and `FromFile` build the PEP and call `Start()` after the DPoP key exists. `signals: false` on the library still allows a PEP. When the PEP wants events (`local`, or `central` with `permitCacheMs` greater than 0), the receiver asks for the policy event, adds subjects, and reports the stream's state (`requested`, `excluded`, `down`) to the PEP, whatever `pep.signals` says, as oidc-caep-risc-rust does. `pep.signals` is the PEP's own: whether it may wait for the event rather than poll.
 
 ## Decide
 
 ```cpp
-iya::PepDecision decision = rp->Decide(login, "read", "order", "42", userinfo_json);
+iya::PepAccess access;
+access.action = "read";
+access.resource_type = "order";
+access.resource_id = "42";
+access.resource_properties_json = R"({"owner":"alice"})";   // optional, a JSON object
+access.action_properties_json = R"({"method":"GET"})";      // optional
+access.context_json = R"({"ip":"203.0.113.7"})";            // optional
+iya::PepDecision decision = rp->Decide(login, access, userinfo_json);
+// or, for the sign-in kept in the session token cache:
+iya::PepDecision decision = rp->DecideSession(session_id, access);
 if (decision.permit) {
-    // http_status is 200. Carry out any obligations the engine returned, then serve the page.
+    // http_status is 200. Discharge decision.obligations first, then serve the page.
+    // decision.advice may be ignored.
 }
 // Anything else: decision.http_status is 403.
 ```
 
-The C function is `iya_oidc_decide`. It fills `iya_oidc_decision` (`kind`, `why`, `http_status`, `permit`) and returns `IYA_OIDC_OK` for a decision, including Unavailable. `login` NULL is no signed-in session.
+`Decide(login, action, resource_type, resource_id, userinfo_json)` is the short form, with no properties and no context. A `*_json` member that is not a JSON object is `OidcError("config")`, for example `access.context_json must be a JSON object`. In `context_json`, `application` and `supported_obligations` are the PEP's and are overwritten.
+
+`DecideSession` (oidc-caep-risc-rust's `decide_session`) reads the sign-in from the session token cache. A session that ended (signed out, expired, or removed by a CAEP `session-revoked` through a receiver built for this relying party) is Deny, `no signed-in session`, and the PEP is not asked.
+
+`PepDecision` carries `kind` (`permit`, `deny`, `unavailable`), `why`, `http_status`, `permit`, and for a Permit `obligations` and `advice`: `PepObligation{id, type, properties_json}`.
+
+### The C API
+
+```c
+iya_oidc_access access = {"read", "order", "42",
+                          "{\"method\":\"GET\"}",       /* action_properties_json, or NULL */
+                          "{\"owner\":\"alice\"}",      /* resource_properties_json, or NULL */
+                          NULL};                         /* context_json, or NULL */
+iya_oidc_decision decision;
+if (iya_oidc_decide_session(rp, session_id, &access, NULL, &decision, &err) == IYA_OIDC_OK) {
+  if (decision.permit) {
+    /* decision.obligations_json and decision.advice_json: [{"id","type","properties"}] */
+  }
+  iya_oidc_decision_free(&decision);
+}
+```
+
+| Function | What it does |
+|---|---|
+| `iya_oidc_decide_access(rp, login, access, userinfo_json, out, err)` | `Decide` with the access, properties and context. `login` NULL is no signed-in session. |
+| `iya_oidc_decide_session(rp, session_id, access, userinfo_json, out, err)` | `DecideSession`. |
+| `iya_oidc_decide(rp, login, action, type, id, userinfo_json, out, err)` | The short form. It leaves `obligations_json` and `advice_json` NULL. |
+| `iya_oidc_decision_free(decision)` | Frees `obligations_json` and `advice_json` (`[]` when there are none). |
+| `iya_oidc_pep_status(rp, &json, err)` | `PepStatusJSON()`; free it with `iya_oidc_string_free`. `{}` without a `pep` section. |
+| `iya_oidc_pep_built()` | 1 when this build has the PEP. |
+| `iya_oidc_receiver_options_init(&options)`, `iya_oidc_receiver_create(&options, on_end, user, &rx, err)` | A receiver from options: `transmitter`, `poll_interval_ms`, `tls_ca` (PEM or a file; empty is the relying party's `tlsCa`), `description`, `add_subjects` (1 by default), `pep_of` (the relying party whose token authorizes the calls, whose session cache loses an ended session, and whose PEP the stream serves), `scope`, and `authorization` (without `pep_of`). `tls_cert` and `tls_key` must be empty: the receiver authenticates with the relying party's client-credentials token and holds no TLS client identity, as in oidc-caep-risc-rust. |
+
+Each returns `IYA_OIDC_OK` for a decision, including Unavailable, and an error code only for bad arguments.
 
 A missing subject id is Deny (`no signed-in session`) and the PDP is not asked. Whether the person is signed in at all is the application's question, asked first. The demo answers that with 401.
 
@@ -148,7 +195,7 @@ The same receiver adds and removes subjects. A person is `iss_sub` (the transmit
 
 When the PEP wants events, the receiver also adds the application itself, `{ "format": "opaque", "id": "<application>" }`, at start, and never removes it.
 
-When `pep.signals` is true and the PEP wants events, the receiver reports the stream: `requested` when the stream carries the event (a delivered list wins over a requested list; if neither list is present the stream counts as requested), `excluded` when the lists do not carry it, and `down` after a failed poll and on `Stop`. When `pep.signals` is false the PEP is left at `none` and polls.
+When the PEP wants events, the receiver reports the stream: `requested` when the stream carries the event (a delivered list wins over a requested list; if neither list is present the stream counts as requested), `excluded` when the lists do not carry it, and `down` after a failed poll and on `Stop`. This does not depend on `pep.signals`. `SignalsReceiver::Options::add_subjects` (and the C option `add_subjects`) false turns Add Subject and Remove Subject off for that receiver, as `ssf.addSubjects: false` does.
 
 ## Credentials
 
@@ -164,7 +211,7 @@ iya-pep signs an assertion with that key and uses the resulting DPoP-bound token
 
 ### Install-time only
 
-`scripts/configure_iya_sts.py` uses `ADMIN_API_CLIENT_SECRET` (or `STS_ADMIN_API_CLIENT_SECRET`) for an `admin:read admin:write` token. Defining the realm attribute `attr1` uses a second token, `admin:read admin:security`, and only when `--pep` is set and a test user is created. The demo never sees either secret.
+`scripts/configure_iya_sts.py` uses `ADMIN_API_CLIENT_SECRET` (or `STS_ADMIN_API_CLIENT_SECRET`) for an `admin:read admin:write` token. Defining the realm attribute `attr1` uses a second token, `admin:read admin:security`, whenever a test user is created, with `--pep` or without. The demo never sees either secret.
 
 ### Trust material
 
@@ -176,7 +223,7 @@ The PEP's credential is the same in both: the certified key and membership of `r
 
 ## Operate it
 
-`PepStatusJSON()` is safe on a health page: name, mode, application, registration, whether a policy is held, counters, the stream state, and the key thumbprint. It does not carry the assertion key or a PEM. The demo's `GET /live-status` includes it under `pep`, plus `username` (from UserInfo), `sub`, and `acr`, beside `signedIn`, `subject`, `receiver`, and `events`.
+`PepStatusJSON()` (C: `iya_oidc_pep_status`) is safe on a health page: name, mode, application, registration, whether a policy is held and its sync token, the decision counters (`decisions`, `allowed`, `refused`, `unavailable`, `undischargeable`), the pull, heartbeat, registration, event and record counters, the Permit cache, the decision times, the times since and until each pull and heartbeat (`*Ms`, `null` until known), the catalogue, the stream state, the key thumbprint, and the section's settings. It does not carry the assertion key or a PEM. The demo's `GET /live-status` includes it under `pep`, plus `username` (from UserInfo), `sub`, and `acr`, beside `signedIn`, `subject`, `receiver`, and `events`.
 
 Rotate the key by replacing the file and certifying the new one. `--pep` keeps an existing key and only binds it again. Delete `demo/generated/pep-key.pem` and run `--pep` again to replace it.
 
@@ -185,6 +232,7 @@ Rotate the key by replacing the file and certifying the new one. `--pep` keeps a
 | What you see | Likely cause |
 |---|---|
 | `pep must be an object` | `pep` is present and is not a JSON object. |
+| `pep is configured, and this build has no embedded PEP` | The library was built with `-DIYA_OIDC_PEP=OFF` (or Conan `pep=False`). Rebuild with it on, or remove the section. |
 | `pep.<name> is not a setting` | The section has a member `PepConfig` does not know. |
 | `pep.assertionKey is the private_key_jwt key` or `the DPoP key` | The PEP's key is one of the application's. Give it a key of its own. |
 | Every decision 403, not registered | The PEP is not bound to this application, or its account is not in `remote-peps`. |
@@ -202,7 +250,7 @@ The home page, once signed in, says `Signed in as <username>` using UserInfo's `
 ADMIN_API_CLIENT_SECRET=... python3 scripts/configure_iya_sts.py --idp https://localhost:8443 --pep central
 ```
 
-A bare `--pep` is `local`. The script creates `pep-oidc-demo` (or `--pep-name`) in `remote-peps`, makes `demo/generated/pep-key.pem` (0600, never printed), certifies it with `CN` equal to that account name, adds the catalogue row `subject.acr` → `urn:example:acr`, gives the application its own policy, and writes the `pep` section (`assertionKey` is `demo/generated/pep-key.pem`). `--dry-run` prints the plan and does not make a key. With `--pep` and a test user it sets `attr1=abc123`. A 403 that says security administrator is not fatal.
+A bare `--pep` is `local`. The script creates `pep-oidc-demo` (or `--pep-name`) in `remote-peps`, makes `demo/generated/pep-key.pem` (0600, never printed), certifies it with `CN` equal to that account name, adds the catalogue row `subject.acr` → `urn:example:acr`, gives the application its own policy, and writes the `pep` section (`assertionKey` is `demo/generated/pep-key.pem`). `--dry-run` prints the plan and does not make a key. With a test user, with `--pep` or without, it defines `attr1` and sets `attr1=abc123`, as the Rust script does. On a re-run against an application that exists it adds the demo's values, skips `oauthClientId` (the application's own name), and sets a single-valued attribute that `add` refuses. A 403 that says security administrator is not fatal.
 
 `docker build --target test` builds the library, including the PEP wiring, and runs `ctest`. It does not start iya-sts.
 

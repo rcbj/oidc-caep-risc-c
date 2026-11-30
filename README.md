@@ -19,8 +19,14 @@ find_package(iya_oidc REQUIRED)
 target_link_libraries(app PRIVATE iya::oidc)
 ```
 
-The package finds the library's own dependencies, and the target carries the include
-directory and C++17. The Docker test stage checks this: it installs the static and the shared
+The embedded iya-sts PEP is optional, as oidc-caep-risc-rust's `pep` feature is: the option
+`IYA_OIDC_PEP` (on by default) fetches [`iya-pep-c`](https://github.com/rcbj/iya-pep-c) at a pinned
+commit and links it; `-DIYA_OIDC_PEP=OFF` builds the library without it, and a configuration
+carrying a `pep` section is then refused at load (`pep is configured, and this build has no
+embedded PEP (build with -DIYA_OIDC_PEP=ON)`). See `docs/remote-pep.md`.
+
+The package finds the library's own dependencies (`iya_pep` only when it was built with the
+PEP), and the target carries the include directory and C++17. The Docker test stage checks this: it installs the static and the shared
 library and builds the C++ smoke test against each through `find_package` (`tests/package/`).
 
 A pull request merged into `main` releases the library after the test workflow succeeds on that commit: `release.yml` tags `v<VERSION>` and makes a GitHub Release, whose source archive is what a package recipe (such as a ConanCenter one) builds from. A direct push does not release. A tag that already exists stays. A pull request into `main` that changes the library must raise `VERSION`, which the CMake project, the package and the tag all read: `version-check.yml` fails it otherwise, so the bump lands on `develop` first. `release.yml` then tags the merge commit on `main`, and a change to tests, the demo, or the docs releases nothing.
@@ -37,7 +43,9 @@ conan create oidc-caep-risc-c --version=0.2.1 --build=missing
 ```
 
 `--version` may be left out, since the recipe reads `VERSION`; given, it must match.
-`-o "iya-oidc-caep-risc/*:shared=True"` builds the shared library; the recipe refuses Windows, which
+`-o "iya-oidc-caep-risc/*:shared=True"` builds the shared library and
+`-o "iya-oidc-caep-risc/*:pep=False"` builds it without the embedded PEP (`cpp_info.libs` then
+names `iya_oidc` alone; with the PEP, `iya_oidc` and `iya_pep`); the recipe refuses Windows, which
 the library does not support yet. A project then requires it like any other package:
 
 ```
@@ -140,7 +148,9 @@ The accepted algorithms are `idTokenSigningAlgs` (default `["RS256"]`) narrowed 
 | `ssf.transmitter` | Transmitter base URL. A trailing slash is removed. Required only when `signals` is on and the object is present. |
 | `ssf.pollIntervalMs` | Poll pause in milliseconds. `3000` stays a poll interval. |
 | `ssf.addSubjects` | Omitted or `true` adds a signed-in person to the transmitter and removes them when their last session ends. `false` turns that off. Any other value is refused. Stored only when `signals` is on and `ssf.transmitter` is set. |
-| `pep` | Optional object. Off unless present. Builds the embedded PEP (`docs/remote-pep.md`). `name` and `assertionKey` are required. `mode` defaults to `local`. Unknown members are refused. |
+| `pep` | Optional object. Off unless present. Builds the embedded PEP (`docs/remote-pep.md`). `name` and `assertionKey` are required. `mode` defaults to `local`. Unknown members are refused. Refused at load by a build without the PEP (`IYA_OIDC_PEP=OFF`). |
+
+The embedded PEP's C++ and C API (`docs/remote-pep.md`, *Decide*): `RelyingParty::Decide(login, PepAccess, userinfo)` and `DecideSession(session_id, PepAccess)` take action and resource properties and context and return a `PepDecision` with `obligations` and `advice`; in C, `iya_oidc_decide_access`, `iya_oidc_decide_session`, `iya_oidc_decision_free`, `iya_oidc_pep_status`, `iya_oidc_pep_built`, and `iya_oidc_receiver_options_init` / `iya_oidc_receiver_create` (TLS trust, `add_subjects`, `pep_of`).
 
 ## Tests
 
@@ -148,7 +158,7 @@ The accepted algorithms are `idTokenSigningAlgs` (default `["RS256"]`) narrowed 
 docker build --target test .
 ```
 
-The `test` stage builds the library and runs `ctest` in Debian bookworm. GitHub Actions uses that command. The demo image does not run the suite. The tests build an in-process stub provider and a stub transmitter. They do not need a live iya-sts. `tests/trust.c` serves HTTPS from a four-certificate chain shaped like iya-sts's and checks that the whole `tlsCa` chain file is the trust store (the leaf alone or another root is refused), that a forged leaf followed by the real CA certificates is refused, that the host name is verified (right chain, wrong name refused; a DNS name and `127.0.0.1` via an IP SAN accepted), and that `scripts/trust_chain.py` writes the whole chain from `GET /tls/server-certificate` and from the handshake.
+The `test` stage builds the library with the embedded PEP and runs `ctest` in Debian bookworm, then builds it with `-DIYA_OIDC_PEP=OFF` and runs the suite again (the PEP tests are replaced by `TestAPepSectionIsRefusedWithoutThePep`). GitHub Actions uses that command. The demo image does not run the suite. The tests build an in-process stub provider and a stub transmitter. They do not need a live iya-sts. `tests/trust.c` serves HTTPS from a four-certificate chain shaped like iya-sts's and checks that the whole `tlsCa` chain file is the trust store (the leaf alone or another root is refused), that a forged leaf followed by the real CA certificates is refused, that the host name is verified (right chain, wrong name refused; a DNS name and `127.0.0.1` via an IP SAN accepted), and that `scripts/trust_chain.py` writes the whole chain from `GET /tls/server-certificate` and from the handshake.
 
 ## Live iya-sts test and the nightly suite
 

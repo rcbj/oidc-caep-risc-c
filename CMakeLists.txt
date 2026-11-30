@@ -19,6 +19,10 @@ else()
 endif()
 option(IYA_OIDC_BUILD_TESTS "Build the tests" ${IYA_OIDC_TOP_LEVEL})
 option(IYA_OIDC_BUILD_PROGRAMS "Build the demo and the command-line programs" ${IYA_OIDC_TOP_LEVEL})
+# The embedded iya-sts PEP (iya-pep-c), as oidc-caep-risc-rust's optional `pep`
+# feature. OFF builds the library without iya_pep: nothing is fetched, and a
+# configuration carrying a pep section is refused at load.
+option(IYA_OIDC_PEP "Build the embedded iya-sts PEP (fetches iya-pep-c at a pinned commit)" ON)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -28,12 +32,14 @@ find_package(Threads REQUIRED)
 
 # The embedded PEP. The pin is that commit, not a branch. A failed clone fails
 # this build. Its own tests stay off: this library's suite covers the wiring.
-include(FetchContent)
-FetchContent_Declare(iya_pep
-  GIT_REPOSITORY https://github.com/rcbj/iya-pep-c.git
-  GIT_TAG c4f2c3adbd704d3c5d567cecc4e304d3b09dc622)
-set(IYA_PEP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(iya_pep)
+if(IYA_OIDC_PEP)
+  include(FetchContent)
+  FetchContent_Declare(iya_pep
+    GIT_REPOSITORY https://github.com/rcbj/iya-pep-c.git
+    GIT_TAG eb8d751db27bb3b6d5bc244e2be7f57440a73209)
+  set(IYA_PEP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(iya_pep)
+endif()
 
 # Static or shared as BUILD_SHARED_LIBS says (static when it is unset).
 add_library(iya_oidc
@@ -42,16 +48,20 @@ add_library(iya_oidc
   src/crypto.cpp
   src/http.cpp
   src/json.cpp
-  src/pep.cpp
   src/rp.cpp
   src/ssf.cpp
   src/util.cpp)
+if(IYA_OIDC_PEP)
+  target_sources(iya_oidc PRIVATE src/pep.cpp)
+  target_compile_definitions(iya_oidc PRIVATE IYA_OIDC_HAS_PEP)
+  target_link_libraries(iya_oidc PUBLIC iya::pep)
+endif()
 add_library(iya::oidc ALIAS iya_oidc)
 target_include_directories(iya_oidc
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
          $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(iya_oidc PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads iya::pep)
+target_link_libraries(iya_oidc PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 # The C++ headers need C++17; a consumer gets that from the target.
 target_compile_features(iya_oidc PUBLIC cxx_std_17)
 set_target_properties(iya_oidc PROPERTIES
@@ -104,9 +114,6 @@ target_include_directories(oidc_trust_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/
 target_link_libraries(oidc_trust_tests PRIVATE iya_oidc OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 add_executable(oidc_cpp_smoke tests/cpp_smoke.cpp)
 target_link_libraries(oidc_cpp_smoke PRIVATE iya_oidc)
-add_executable(oidc_pep_tests tests/pep_tests.cpp)
-target_include_directories(oidc_pep_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(oidc_pep_tests PRIVATE iya_oidc OpenSSL::Crypto)
 enable_testing()
 set(IYA_TESTS
   TestDefaultScopesAndAtHash
@@ -142,12 +149,26 @@ set(IYA_TRUST_TESTS
   TestAForgedLeafBeforeTheRealCaIsRefused
   TestHostNameIsChecked
   TestConfigureWritesTheWholeChain
+  TestConfigurePlanAndRerun
 )
 foreach(name ${IYA_TRUST_TESTS})
   add_test(NAME ${name} COMMAND oidc_trust_tests ${name})
   set_tests_properties(${name} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 180)
 endforeach()
 add_test(NAME CppSmoke COMMAND oidc_cpp_smoke)
-add_test(NAME Pep COMMAND oidc_pep_tests)
-set_tests_properties(Pep PROPERTIES TIMEOUT 60)
+if(IYA_OIDC_PEP)
+  add_executable(oidc_pep_tests tests/pep_tests.cpp)
+  target_include_directories(oidc_pep_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_definitions(oidc_pep_tests PRIVATE IYA_OIDC_HAS_PEP)
+  target_link_libraries(oidc_pep_tests PRIVATE iya_oidc OpenSSL::Crypto)
+  add_test(NAME Pep COMMAND oidc_pep_tests)
+  set_tests_properties(Pep PROPERTIES TIMEOUT 120)
+else()
+  # Built without the PEP: a pep section is refused at load, and the PEP's C
+  # API answers as for a relying party without one.
+  add_executable(oidc_no_pep_tests tests/no_pep.c)
+  target_link_libraries(oidc_no_pep_tests PRIVATE iya_oidc)
+  set_target_properties(oidc_no_pep_tests PROPERTIES LINKER_LANGUAGE CXX)
+  add_test(NAME TestAPepSectionIsRefusedWithoutThePep COMMAND oidc_no_pep_tests)
+endif()
 endif()

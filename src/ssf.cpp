@@ -20,7 +20,6 @@
 #include "b64.hpp"
 #include "crypto.hpp"
 #include "http.hpp"
-#include "iya/pep.hpp"
 #include "json.hpp"
 #include "util.hpp"
 
@@ -31,6 +30,9 @@ const char *kCaep = "https://schemas.openid.net/secevent/caep/event-type/";
 const char *kRisc = "https://schemas.openid.net/secevent/risc/event-type/";
 const char *kSsf = "https://schemas.openid.net/secevent/ssf/event-type/";
 const char *kPoll = "urn:ietf:rfc:8936";
+// The embedded PEP's nudge (iya-pep's kPoliciesChangedEvent), spelled here so
+// the receiver builds without the PEP (IYA_OIDC_PEP=OFF).
+const char *kPoliciesChangedEvent = "urn:iya:sts:secevent:event-type:pep-policies-changed";
 
 struct EventName {
   const char *name;
@@ -737,7 +739,7 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
     if (!events || events->type != JType::Object || events->o.empty())
       throw OidcError("validation", "the SET carries no events");
     for (const auto &ev : events->o) {
-      if (relying_party && ev.first == iya::pep::kPoliciesChangedEvent) {
+      if (relying_party && ev.first == kPoliciesChangedEvent) {
         std::string event_body = ev.second.type == JType::Null ? std::string("{}") : Stringify(ev.second);
         relying_party->OnPepPolicy(event_body);
       }
@@ -936,7 +938,9 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
   }
 
   void RememberPep(const J &stream) {
-    if (!relying_party || !relying_party->PepUsesSignals() || !relying_party->PepWantsEvents()) return;
+    // Whenever the PEP wants events, as oidc-caep-risc-rust (ssf.rs start):
+    // not only when its signals flag is on.
+    if (!relying_party || !relying_party->PepWantsEvents()) return;
     const J *delivered = stream.find("events_delivered");
     const J *requested = stream.find("events_requested");
     const J *list = nullptr;
@@ -946,7 +950,7 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
     if (list) {
       carried = false;
       for (const J &item : list->a)
-        if (Sprint(&item) == iya::pep::kPoliciesChangedEvent) carried = true;
+        if (Sprint(&item) == kPoliciesChangedEvent) carried = true;
     }
     std::string state = carried ? "requested" : "excluded";
     {
@@ -1083,10 +1087,11 @@ std::unique_ptr<SignalsReceiver> SignalsReceiver::New(
   impl->on_response = std::move(opts.on_response);
   impl->events_requested = opts.events_requested.empty() ? DefaultRequested() : opts.events_requested;
   impl->relying_party = opts.relying_party;
+  impl->add_subjects = opts.add_subjects;
   if (opts.relying_party) {
-    impl->add_subjects = opts.relying_party->add_subjects();
+    impl->add_subjects = opts.add_subjects && opts.relying_party->add_subjects();
     if (opts.relying_party->PepWantsEvents()) {
-      const std::string event = iya::pep::kPoliciesChangedEvent;
+      const std::string event = kPoliciesChangedEvent;
       bool have = false;
       for (const auto &one : impl->events_requested)
         if (one == event) have = true;
