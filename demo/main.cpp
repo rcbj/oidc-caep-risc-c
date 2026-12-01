@@ -36,6 +36,22 @@
 #include "json.hpp"
 #include "util.hpp"
 
+#include <stdexcept>
+
+#ifdef IYA_OIDC_DEMO_FLOW
+namespace iya_demo_flow {
+struct Answer {
+  int status = 0;
+  std::string location;
+  std::string body;
+};
+void Prepare(const std::string &config_path);
+void Seed(const std::string &sid, const iya::Login &login);
+Answer Call(const std::string &method, const std::string &target, const std::string &sid);
+void Shutdown();
+}  // namespace iya_demo_flow
+#endif
+
 namespace {
 
 const char *kSession = "oidc_session";
@@ -299,6 +315,55 @@ std::map<std::string, std::string> QueryMap(const std::string &query) {
     i = amp + 1;
   }
   return out;
+}
+
+std::string ChosenTab(const std::string &query) {
+  auto values = QueryMap(query);
+  auto found = values.find("tab");
+  if (found == values.end()) return "identity";
+  if (found->second == "events" || found->second == "pep") return found->second;
+  return "identity";
+}
+
+std::string QueryOne(const std::string &query, const std::string &key) {
+  auto values = QueryMap(query);
+  auto found = values.find(key);
+  return found == values.end() ? std::string() : found->second;
+}
+
+std::string SectionTabs(const std::string &active, size_t count) {
+  auto link = [&](const std::string &id, const std::string &label) {
+    std::string selected = id == active ? "true" : "false";
+    return "<a class=\"page-tab\" role=\"tab\" href=\"/?tab=" + id + "\" aria-selected=\"" + selected + "\">" + label + "</a>";
+  };
+  std::string shown = count == 0 ? std::string() : std::to_string(count);
+  std::string events = "CAEP &amp; RISC events <span class=\"count\" id=\"signal-count\">" + shown + "</span>";
+  return "<nav class=\"page-tabs\" role=\"tablist\" aria-label=\"Sections\">" + link("identity", "Identity") +
+         link("events", events) + link("pep", "Policy enforcement") + "</nav>";
+}
+
+std::string FactText(const iya::J &value) {
+  if (value.type == iya::JType::Null) return {};
+  if (value.type == iya::JType::Bool) return value.b ? "true" : "false";
+  if (value.type == iya::JType::String) return value.s;
+  if (value.type == iya::JType::Int) return std::to_string(value.i);
+  if (value.type == iya::JType::Float && value.d == static_cast<double>(static_cast<long long>(value.d)))
+    return std::to_string(static_cast<long long>(value.d));
+  return iya::Sprint(value);
+}
+
+std::string PolicyRows(const iya::J &status) {
+  static const char *keys[] = {"name",        "mode",         "application", "clientId",    "registered", "running",
+                               "holdsPolicy", "policyCount",  "syncToken",   "eventStream", "eventsReceived",
+                               "decisions",   "allowed",      "refused",     "denied",      "unavailable", "lastError"};
+  std::string rows;
+  if (status.type != iya::JType::Object) return rows;
+  for (const char *key : keys) {
+    const iya::J *value = status.find(key);
+    if (!value || value->type == iya::JType::Null) continue;
+    rows += "<tr><th>" + HtmlEscape(key) + "</th><td>" + HtmlEscape(FactText(*value)) + "</td></tr>";
+  }
+  return rows;
 }
 
 std::string CookieValue(const Req &req, const std::string &name) {
@@ -608,6 +673,56 @@ struct App {
     return rp.get();
   }
 
+  std::string EventsPanel(const std::string &verify) {
+    std::vector<LiveEvent> copy;
+    std::string state;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      copy = events;
+      state = receiver_state;
+    }
+    std::string notice;
+    if (verify == "sent") {
+      notice = "<p class=\"notice\">A verification event was requested; it appears below when the transmitter sends it.</p>";
+    } else if (verify == "refused") {
+      notice = "<p class=\"problem\">The transmitter refused the verification request.</p>";
+    }
+    std::string items;
+    for (auto it = copy.rbegin(); it != copy.rend(); ++it) {
+      items += "<li class=\"log-item\"><p>" + HtmlEscape(it->type) + "</p>";
+      if (!it->jti.empty()) items += "<p><small>jti " + HtmlEscape(it->jti) + "</small></p>";
+      items += "</li>";
+    }
+    if (items.empty()) items = "<li class=\"empty\">No CAEP or RISC event yet.</li>";
+    return notice + "<p><small>Shared Signals: " + HtmlEscape(state) + "</small></p>" +
+           "<form method=\"post\" action=\"/signals/verify\"><button type=\"submit\">Request verification event</button></form>" +
+           "<ul class=\"log\" id=\"log\">" + items + "</ul>";
+  }
+
+  std::string PolicyPanel() {
+    iya::RelyingParty *party = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      party = rp.get();
+    }
+    if (!party || !party->has_pep())
+      return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>";
+    iya::J status;
+    try {
+      status = iya::Parse(party->PepStatusJSON());
+    } catch (const std::exception &) {
+      return "<h2>Policy enforcement</h2><p>The policy enforcement point did not report its status.</p>";
+    }
+    std::string rows = PolicyRows(status);
+    if (rows.empty()) return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>";
+    return "<h2>Policy enforcement</h2><table class=\"facts\">" + rows + "</table>";
+  }
+
+  size_t EventCount() {
+    std::lock_guard<std::mutex> lock(mu);
+    return events.size();
+  }
+
   void Home(int fd, const Req &req) {
     Session sess;
     std::string sid = SessionOf(req, &sess);
@@ -667,11 +782,16 @@ struct App {
         if (row.second.empty()) continue;
         rows += "<tr><th>" + HtmlEscape(row.first) + "</th><td>" + HtmlEscape(row.second) + "</td></tr>";
       }
-      std::string body = "<h1>Signed in as " + HtmlEscape(who) + "</h1><table class=\"facts\">" + rows +
-                         "</table><p><small>The access token and the refresh token stay in this process. This page does not show them. " +
-                         HtmlEscape(token_note) + "</small></p><p><small>Shared Signals: " +
-                         HtmlEscape(State()) +
-                         "</small></p><form method=\"post\" action=\"/logout\"><button type=\"submit\">Sign out</button></form>";
+      std::string tab = ChosenTab(req.query);
+      std::string identity = "<table class=\"facts\">" + rows +
+                             "</table><p><small>The access token and the refresh token stay in this process. This page does not show them. " +
+                             HtmlEscape(token_note) + "</small></p>";
+      std::string panel = identity;
+      if (tab == "events") panel = EventsPanel(QueryOne(req.query, "verify"));
+      else if (tab == "pep") panel = PolicyPanel();
+      std::string body = "<h1>Signed in as " + HtmlEscape(who) + "</h1>" + SectionTabs(tab, EventCount()) +
+                         "<div role=\"tabpanel\" id=\"panel\" data-tab=\"" + tab + "\">" + panel +
+                         "</div><form method=\"post\" action=\"/logout\"><button type=\"submit\">Sign out</button></form>";
       Send(fd, 200, Page("Signed in", body, who), "text/html; charset=utf-8", {});
       return;
     }
@@ -903,6 +1023,35 @@ struct App {
         Logout(fd, req);
         return;
       }
+      if (req.path == "/signals/verify" && req.method == "POST") {
+        Session sess;
+        if (SessionOf(req, &sess).empty()) {
+          Redirect(fd, 303, "/", {});
+          return;
+        }
+        iya::SignalsReceiver *rx = nullptr;
+        {
+          std::lock_guard<std::mutex> lock(mu);
+          rx = receiver.get();
+        }
+        std::string outcome = "refused";
+        if (rx) {
+          try {
+            unsigned char buf[8];
+            RAND_bytes(buf, sizeof buf);
+            rx->Verify(iya::B64URLEncode(buf, sizeof buf));
+            try {
+              rx->PollOnce();
+            } catch (const std::exception &) {
+            }
+            outcome = "sent";
+          } catch (const std::exception &e) {
+            std::fprintf(stderr, "ssf: verification request refused: %s\n", e.what());
+          }
+        }
+        Redirect(fd, 303, "/?tab=events&verify=" + outcome, {});
+        return;
+      }
       Send(fd, 404, Page("Not found", "<h1>Not found</h1>"), "text/html; charset=utf-8", {});
     } catch (const std::exception &e) {
       std::fprintf(stderr, "demo: %s\n", e.what());
@@ -912,8 +1061,144 @@ struct App {
   }
 };
 
+#ifdef IYA_OIDC_DEMO_FLOW
+App *g_flow_app = nullptr;
+std::shared_ptr<iya::MemorySessionStore> g_flow_store;
+
+iya_demo_flow::Answer ParseFlowHttp(const std::string &raw) {
+  iya_demo_flow::Answer out;
+  auto head_end = raw.find("\r\n\r\n");
+  std::string head = head_end == std::string::npos ? raw : raw.substr(0, head_end);
+  if (head_end != std::string::npos) out.body = raw.substr(head_end + 4);
+  auto line_end = head.find("\r\n");
+  std::string start = line_end == std::string::npos ? head : head.substr(0, line_end);
+  auto sp1 = start.find(' ');
+  auto sp2 = start.find(' ', sp1 == std::string::npos ? 0 : sp1 + 1);
+  if (sp1 != std::string::npos) {
+    std::string code = sp2 == std::string::npos ? start.substr(sp1 + 1) : start.substr(sp1 + 1, sp2 - sp1 - 1);
+    out.status = std::atoi(code.c_str());
+  }
+  size_t at = line_end == std::string::npos ? head.size() : line_end + 2;
+  while (at < head.size()) {
+    auto next = head.find("\r\n", at);
+    if (next == std::string::npos) next = head.size();
+    std::string line = head.substr(at, next - at);
+    auto colon = line.find(':');
+    if (colon != std::string::npos) {
+      std::string name = line.substr(0, colon);
+      for (char &c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      std::string value = line.substr(colon + 1);
+      while (!value.empty() && (value[0] == ' ' || value[0] == '\t')) value.erase(value.begin());
+      if (name == "location") out.location = value;
+    }
+    if (next == head.size()) break;
+    at = next + 2;
+  }
+  return out;
+}
+
+void FlowPrepare(const std::string &config_path) {
+  if (g_flow_app) throw std::runtime_error("demo flow already prepared");
+  g_flow_app = new App();
+  g_flow_app->secret.assign(32, 's');
+  g_flow_app->config_path = config_path;
+  std::lock_guard<std::mutex> lock(g_flow_app->mu);
+  iya::RelyingParty *party = g_flow_app->Relying();
+  if (!party) throw std::runtime_error(g_flow_app->rp_err.empty() ? "the relying party did not start" : g_flow_app->rp_err);
+}
+
+void FlowSeed(const std::string &sid, const iya::Login &login) {
+  if (!g_flow_app || !g_flow_app->rp) throw std::runtime_error("demo flow is not prepared");
+  if (!g_flow_store) {
+    g_flow_store = std::make_shared<iya::MemorySessionStore>();
+    auto kept = g_flow_store;
+    g_flow_app->rp->SetSessionStore(std::move(kept));
+  }
+  iya::SessionTokens tokens;
+  tokens.access_token = "user-access";
+  tokens.token_type = "Bearer";
+  tokens.subject = login.subject;
+  tokens.claims_json = login.claims_json;
+  tokens.has_expires = true;
+  tokens.expires_at = iya::NowSec() + 3600;
+  g_flow_store->Put(sid, tokens);
+  Session sess;
+  sess.login = login;
+  sess.expires = iya::NowSec() + 3600;
+  std::lock_guard<std::mutex> lock(g_flow_app->mu);
+  g_flow_app->sessions[sid] = std::move(sess);
+}
+
+iya_demo_flow::Answer FlowCall(const std::string &method, const std::string &target, const std::string &sid) {
+  if (!g_flow_app) throw std::runtime_error("demo flow is not prepared");
+  int sv[2] = {-1, -1};
+  if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) throw std::runtime_error("socketpair failed");
+  Req req;
+  req.method = method;
+  auto q = target.find('?');
+  if (q == std::string::npos) req.path = target;
+  else {
+    req.path = target.substr(0, q);
+    req.query = target.substr(q + 1);
+  }
+  if (!sid.empty()) req.headers.emplace_back("Cookie", std::string(kSession) + "=" + sid);
+  std::string raw;
+  std::thread reader([&] {
+    char buf[4096];
+    while (true) {
+      ssize_t n = ::recv(sv[1], buf, sizeof buf, 0);
+      if (n <= 0) break;
+      raw.append(buf, buf + n);
+    }
+  });
+  try {
+    g_flow_app->Route(sv[0], req);
+  } catch (...) {
+    ::shutdown(sv[0], SHUT_WR);
+    reader.join();
+    ::close(sv[0]);
+    ::close(sv[1]);
+    throw;
+  }
+  ::shutdown(sv[0], SHUT_WR);
+  reader.join();
+  ::close(sv[0]);
+  ::close(sv[1]);
+  return ParseFlowHttp(raw);
+}
+
+void FlowShutdown() {
+  if (!g_flow_app) return;
+  std::unique_ptr<iya::SignalsReceiver> rx;
+  std::unique_ptr<iya::RelyingParty> party;
+  {
+    std::lock_guard<std::mutex> lock(g_flow_app->mu);
+    rx = std::move(g_flow_app->receiver);
+    party = std::move(g_flow_app->rp);
+  }
+  if (rx) rx->Stop();
+  rx.reset();
+  party.reset();
+  delete g_flow_app;
+  g_flow_app = nullptr;
+  g_flow_store.reset();
+}
+#endif
+
 }  // namespace
 
+#ifdef IYA_OIDC_DEMO_FLOW
+namespace iya_demo_flow {
+void Prepare(const std::string &config_path) { FlowPrepare(config_path); }
+void Seed(const std::string &sid, const iya::Login &login) { FlowSeed(sid, login); }
+Answer Call(const std::string &method, const std::string &target, const std::string &sid) {
+  return FlowCall(method, target, sid);
+}
+void Shutdown() { FlowShutdown(); }
+}  // namespace iya_demo_flow
+#endif
+
+#ifndef IYA_OIDC_DEMO_NO_MAIN
 int main(int argc, char **argv) {
   std::string public_url = std::getenv("PUBLIC_URL") ? std::getenv("PUBLIC_URL") : "";
   bool given = (std::getenv("PUBLIC_URL") && std::getenv("PUBLIC_URL")[0]) ||
@@ -1022,3 +1307,4 @@ int main(int argc, char **argv) {
     }).detach();
   }
 }
+#endif

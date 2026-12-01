@@ -190,6 +190,12 @@ if(IYA_OIDC_PEP)
   target_link_libraries(oidc_pep_tests PRIVATE iya_oidc OpenSSL::Crypto)
   add_test(NAME Pep COMMAND oidc_pep_tests)
   set_tests_properties(Pep PROPERTIES TIMEOUT 120)
+  add_executable(oidc_demo_flow_tests tests/demo_flow.cpp demo/main.cpp)
+  target_include_directories(oidc_demo_flow_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_definitions(oidc_demo_flow_tests PRIVATE IYA_OIDC_DEMO_NO_MAIN IYA_OIDC_DEMO_FLOW)
+  target_link_libraries(oidc_demo_flow_tests PRIVATE iya_oidc OpenSSL::Crypto Threads::Threads)
+  add_test(NAME demo_flow_matches_the_policy COMMAND oidc_demo_flow_tests)
+  set_tests_properties(demo_flow_matches_the_policy PROPERTIES TIMEOUT 120)
 else()
   # Built without the PEP: a pep section is refused at load, and the PEP's C
   # API answers as for a relying party without one.
