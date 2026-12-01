@@ -242,6 +242,8 @@ Rotate the key by replacing the file and certifying the new one. `--pep` keeps a
 
 ## The demo
 
+The signed-in home page has three tabs: **Identity**, **CAEP & RISC events**, and **Policy enforcement**. On the events tab the button is **Request verification event**. The policy tab is four collapsible panes: Decisions (how many, allowed, denied, unavailable, stopped by an obligation, and the mean and slowest time), Cached policy, The PEP, and Control plane. Denied counts refusals. With no PEP configured the tab says there is no policy enforcement point.
+
 `GET /attribute-protected` and `GET /orders/<id>` (and any other method on an order) are decided when `demo/oidc.json` has a `pep` section. The shipped file has none. No sign-in is 401, heading Sign in first, and the PEP is not asked. No PEP, or a decision that cannot be asked, is 403, heading Not allowed, body "No decision could be asked for." Otherwise the status is `http_status`. A Permit on an order is 200, heading `Order <id>`, and the words "The PEP permitted". A Permit on the attribute page is 200, heading Allowed, and "The PEP permitted it: your attr1 is abc123". Anything else is 403, heading Not allowed.
 
 The home page, once signed in, says `Signed in as <username>` using UserInfo's `username`, then `preferred_username`, then `sub`. The top bar links Attribute-protected, Order 42, and home. The account menu offers Sign in with another account (`/login?prompt=login`) and Sign out. The header and footer stay "oidc-caep-risc-c demo".
