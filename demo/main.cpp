@@ -19,6 +19,7 @@
 
 #include <cctype>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -342,28 +343,148 @@ std::string SectionTabs(const std::string &active, size_t count) {
          link("events", events) + link("pep", "Policy enforcement") + "</nav>";
 }
 
-std::string FactText(const iya::J &value) {
-  if (value.type == iya::JType::Null) return {};
-  if (value.type == iya::JType::Bool) return value.b ? "true" : "false";
-  if (value.type == iya::JType::String) return value.s;
-  if (value.type == iya::JType::Int) return std::to_string(value.i);
-  if (value.type == iya::JType::Float && value.d == static_cast<double>(static_cast<long long>(value.d)))
-    return std::to_string(static_cast<long long>(value.d));
-  return iya::Sprint(value);
+std::string Dash() { return "\u2014"; }
+
+std::string FormatMillis(uint64_t ms, bool ago) {
+  uint64_t s = ms / 1000;
+  if (s == 0) return ago ? "just now" : "now";
+  std::string text;
+  if (s < 120) text = std::to_string(s) + " s";
+  else if (s < 7200) text = std::to_string(s / 60) + " min " + std::to_string(s % 60) + " s";
+  else text = std::to_string(s / 3600) + " h " + std::to_string((s % 3600) / 60) + " min";
+  return ago ? text + " ago" : "in " + text;
 }
 
-std::string PolicyRows(const iya::J &status) {
-  static const char *keys[] = {"name",        "mode",         "application", "clientId",    "registered", "running",
-                               "holdsPolicy", "policyCount",  "syncToken",   "eventStream", "eventsReceived",
-                               "decisions",   "allowed",      "refused",     "denied",      "unavailable", "lastError"};
-  std::string rows;
-  if (status.type != iya::JType::Object) return rows;
-  for (const char *key : keys) {
-    const iya::J *value = status.find(key);
-    if (!value || value->type == iya::JType::Null) continue;
-    rows += "<tr><th>" + HtmlEscape(key) + "</th><td>" + HtmlEscape(FactText(*value)) + "</td></tr>";
+std::string FormatMicros(uint64_t micros) {
+  if (micros >= 1000) {
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "%.1f ms", static_cast<double>(micros) / 1000.0);
+    return buf;
   }
-  return rows;
+  return std::to_string(micros) + " \u00b5s";
+}
+
+bool AsU64(const iya::J *v, uint64_t &out) {
+  if (!v) return false;
+  if (v->type == iya::JType::Int) {
+    if (v->i < 0) return false;
+    out = static_cast<uint64_t>(v->i);
+    return true;
+  }
+  if (v->type == iya::JType::Float) {
+    if (!(v->d >= 0.0) || v->d > static_cast<double>(UINT64_MAX)) return false;
+    auto n = static_cast<uint64_t>(v->d);
+    if (static_cast<double>(n) != v->d) return false;
+    out = n;
+    return true;
+  }
+  return false;
+}
+
+const iya::J *Pick(const iya::J &status, const char *primary, const char *fallback = nullptr) {
+  const iya::J *v = status.type == iya::JType::Object ? status.find(primary) : nullptr;
+  if (v && v->type != iya::JType::Null) return v;
+  if (!fallback || status.type != iya::JType::Object) return v;
+  const iya::J *w = status.find(fallback);
+  if (w && w->type != iya::JType::Null) return w;
+  return v ? v : w;
+}
+
+std::string Show(const iya::J *v) {
+  if (!v || v->type == iya::JType::Null) return Dash();
+  if (v->type == iya::JType::Bool) return v->b ? "yes" : "no";
+  if (v->type == iya::JType::String) return v->s.empty() ? Dash() : v->s;
+  uint64_t n = 0;
+  if (AsU64(v, n)) return std::to_string(n);
+  if (v->type == iya::JType::Int) return std::to_string(v->i);
+  return Dash();
+}
+
+std::string ShowKey(const iya::J &status, const char *key) { return Show(Pick(status, key)); }
+
+std::string RawString(const iya::J *v) {
+  if (!v || v->type != iya::JType::String) return {};
+  return v->s;
+}
+
+std::string Ago(const iya::J &status, const char *ms_key, const char *plain, bool ago) {
+  uint64_t n = 0;
+  if (!AsU64(Pick(status, ms_key, plain), n)) return Dash();
+  return FormatMillis(n, ago);
+}
+
+std::string MicrosOf(const iya::J &status, const char *key) {
+  uint64_t n = 0;
+  if (!AsU64(Pick(status, key), n)) return Dash();
+  return FormatMicros(n);
+}
+
+std::string PepRow(const std::string &label, const std::string &value) {
+  return "<tr><th>" + HtmlEscape(label) + "</th><td>" + HtmlEscape(value) + "</td></tr>";
+}
+
+std::string PepPane(const char *id, const char *title, const std::string &rows) {
+  return std::string("<details class=\"card pane\" id=\"") + id + "\" open><summary><h2>" + HtmlEscape(title) +
+         "</h2></summary><table class=\"facts\">" + rows + "</table></details>";
+}
+
+// Denied is the refused counter alone. Unavailable is its own row.
+std::string PolicyPanes(const iya::J &status) {
+  bool local = RawString(Pick(status, "mode")) == "local";
+  std::string decisions;
+  decisions += PepRow("Decisions", ShowKey(status, "decisions"));
+  decisions += PepRow("Allowed", ShowKey(status, "allowed"));
+  decisions += PepRow("Denied", ShowKey(status, "refused"));
+  decisions += PepRow("Unavailable (no decision; refused)", ShowKey(status, "unavailable"));
+  decisions += PepRow("Stopped by an obligation", ShowKey(status, "undischargeable"));
+  decisions += PepRow("Mean time per decision", MicrosOf(status, "meanDecisionMicros"));
+  decisions += PepRow("Slowest decision", MicrosOf(status, "maxDecisionMicros"));
+  if (!local) {
+    decisions += PepRow("Permit cache", ShowKey(status, "permitCacheEntries") + " held, " + ShowKey(status, "permitCacheHits") +
+                                            " answered from it");
+  }
+  std::string policy;
+  policy += PepRow("Policies held", local ? ShowKey(status, "policyCount") : "\u2014 (central mode: iya-sts decides)");
+  policy += PepRow("Last policy update", Ago(status, "sincePolicyUpdateMs", "sincePolicyUpdate", true));
+  policy += PepRow("Last pull (changed or not)", Ago(status, "sinceLastPullMs", "sinceLastPull", true));
+  policy += PepRow("Next scheduled pull", Ago(status, "untilNextPullMs", "untilNextPull", false));
+  policy += PepRow("Pulls", ShowKey(status, "pulls") + " (" + ShowKey(status, "pullsChanged") + " brought changes, " +
+                                 ShowKey(status, "pullFailures") + " failed)");
+  policy += PepRow("Policy-change events", ShowKey(status, "eventsReceived") + " acted on, " + ShowKey(status, "eventsIgnored") +
+                                               " for another PEP; last " + Ago(status, "sinceLastEventMs", "sinceLastEvent", true));
+  policy += PepRow("Catalogue claims sent", ShowKey(status, "catalogueSubjectProperties"));
+  if (local) policy += PepRow("Policy set version", ShowKey(status, "syncToken"));
+  policy += PepRow("Catalogue version", ShowKey(status, "catalogueToken"));
+  std::string up = Ago(status, "uptimeMs", "uptime", false);
+  if (up.compare(0, 3, "in ") == 0) up.erase(0, 3);
+  std::string pep;
+  pep += PepRow("Name", ShowKey(status, "name"));
+  pep += PepRow("Mode", ShowKey(status, "mode"));
+  pep += PepRow("Application", ShowKey(status, "application"));
+  pep += PepRow("iya-sts", ShowKey(status, "pdpUrl"));
+  pep += PepRow("Registered", ShowKey(status, "registered"));
+  pep += PepRow("Running", ShowKey(status, "running") + " (up " + up + ")");
+  pep += PepRow("Policy-change events on the stream", ShowKey(status, "eventStream"));
+  pep += PepRow("Protocol version", ShowKey(status, "protocolVersion"));
+  pep += PepRow("Key thumbprint", ShowKey(status, "keyThumbprint"));
+  std::string control;
+  control += PepRow("Heartbeats", ShowKey(status, "heartbeats") + " (" + ShowKey(status, "heartbeatFailures") + " failed)");
+  control += PepRow("Last heartbeat", Ago(status, "sinceLastHeartbeatMs", "sinceLastHeartbeat", true));
+  control += PepRow("Next heartbeat", Ago(status, "untilNextHeartbeatMs", "untilNextHeartbeat", false));
+  control += PepRow("Registrations", ShowKey(status, "registrations"));
+  control += PepRow("Decision records", ShowKey(status, "recordsQueued") + " queued, " + ShowKey(status, "recordsShipped") +
+                                            " sent, " + ShowKey(status, "recordsDropped") + " dropped");
+  std::string out = "<h2>Policy enforcement</h2>";
+  std::string err = RawString(Pick(status, "lastError"));
+  if (!err.empty()) {
+    out += "<details class=\"card pane\" id=\"pep-problems\" open><summary><h2>Problems</h2></summary><p class=\"problem\">" +
+           HtmlEscape(err) + "</p></details>";
+  }
+  out += PepPane("pep-decisions", "Decisions", decisions);
+  out += PepPane("pep-cached-policy", "Cached policy", policy);
+  out += PepPane("pep-the-pep", "The PEP", pep);
+  out += PepPane("pep-control-plane", "Control plane", control);
+  return out;
 }
 
 std::string CookieValue(const Req &req, const std::string &name) {
@@ -713,9 +834,9 @@ struct App {
     } catch (const std::exception &) {
       return "<h2>Policy enforcement</h2><p>The policy enforcement point did not report its status.</p>";
     }
-    std::string rows = PolicyRows(status);
-    if (rows.empty()) return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>";
-    return "<h2>Policy enforcement</h2><table class=\"facts\">" + rows + "</table>";
+    if (status.type != iya::JType::Object)
+      return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>";
+    return PolicyPanes(status);
   }
 
   size_t EventCount() {
