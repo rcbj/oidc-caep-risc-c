@@ -9,7 +9,7 @@
 int main() {
   const char *bad =
       "{\"signals\":\"no\",\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\","
-      "\"client_id\":\"oidc-caep-risc-demo\",\"clientSecret\":\"secret\","
+      "\"client_id\":\"oidc-caep-risc-c-demo\",\"clientSecret\":\"secret\","
       "\"redirectUri\":\"http://127.0.0.1/callback\"}";
   try {
     std::string resolved = iya::ResolveConfigJSON(bad, ".");
@@ -27,7 +27,7 @@ int main() {
   if (std::string(iya::DefaultScopes()) != "openid profile email offline_access ssf.read ssf.manage") return 4;
   const char *ok =
       "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\","
-      "\"client_id\":\"oidc-caep-risc-demo\",\"clientSecret\":\"secret\","
+      "\"client_id\":\"oidc-caep-risc-c-demo\",\"clientSecret\":\"secret\","
       "\"redirectUri\":\"http://127.0.0.1/callback\"}";
   std::string resolved = iya::ResolveConfigJSON(ok, ".");
   if (resolved.find("ssf.read") == std::string::npos || resolved.find("\"signals\"") != std::string::npos) {

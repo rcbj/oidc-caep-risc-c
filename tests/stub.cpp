@@ -43,7 +43,7 @@
 
 namespace {
 
-const char *kClient = "oidc-caep-risc-demo";
+const char *kClient = "oidc-caep-risc-c-demo";
 const char *kSecret = "test-secret";
 const char *kScopes = "openid profile email offline_access ssf.read ssf.manage";
 

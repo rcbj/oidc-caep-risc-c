@@ -304,7 +304,7 @@ static int rp_over_tls(const char *host, int port, const char *ca_path, iya_oidc
   char *config = tprintf("%s/oidc.json", dir);
   char *secret = tprintf("%s/client-secret", dir);
   char *json = tprintf(
-      "{\"metadataUrl\":\"https://%s:%d/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-demo\","
+      "{\"metadataUrl\":\"https://%s:%d/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-c-demo\","
       "\"clientSecret\":\"file:client-secret\",\"redirectUri\":\"http://localhost:3000/callback\",\"tlsCa\":\"%s\"}",
       host, port, ca_path);
   write_text(secret, "s3cret\n");
@@ -450,7 +450,7 @@ static int test_configure_writes_the_whole_chain(void) {
   if (!mkdtemp(dir)) return fail("mkdtemp");
   char *config = tprintf("%s/oidc.json", dir);
   char *json = tprintf(
-      "{\"metadataUrl\":\"https://127.0.0.1:%d/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-demo\","
+      "{\"metadataUrl\":\"https://127.0.0.1:%d/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-c-demo\","
       "\"clientSecret\":\"file:generated/client-secret\",\"redirectUri\":\"http://localhost:3000/callback\","
       "\"scopes\":\"openid\",\"tlsCa\":\"generated/idp-ca.pem\"}\n",
       published->port);
