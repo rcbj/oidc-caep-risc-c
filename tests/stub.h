@@ -19,6 +19,8 @@ const char *iya_test_provider_url(iya_test_provider *provider);
 char *iya_test_provider_config(iya_test_provider *provider, const char *overrides_json);
 char *iya_test_provider_config_jwt(iya_test_provider *provider);
 void iya_test_provider_set_par(iya_test_provider *provider, int on);
+/* Each authorization without a login_hint signs in a new person: user-d1, user-d2, ... */
+void iya_test_provider_set_distinct_users(iya_test_provider *provider, int on);
 void iya_test_provider_set_corrupt(iya_test_provider *provider, int on);
 void iya_test_provider_set_aud(iya_test_provider *provider, const char *aud);
 void iya_test_provider_set_exp(iya_test_provider *provider, long long exp);
@@ -56,6 +58,12 @@ const char *iya_test_tx_ack_at(iya_test_tx *tx, int index);
 const char *iya_test_tx_err(iya_test_tx *tx, const char *jti);
 const char *iya_test_tx_verify_state(iya_test_tx *tx);
 int iya_test_tx_verify_status(iya_test_tx *tx);
+/* Publish Add and Remove Subject endpoints (each answering after delay_ms). */
+void iya_test_tx_set_subjects(iya_test_tx *tx, int on, int delay_ms);
+/* 1 when the subject (its sub, email or id) was added and not removed since. */
+int iya_test_tx_has_subject(iya_test_tx *tx, const char *name);
+int iya_test_tx_subject_calls(iya_test_tx *tx);
+int iya_test_tx_polls(iya_test_tx *tx);
 
 char *iya_test_sign_set(const char *payload_json, const char *header_json, int which_key);
 char *iya_test_ssf_jwks(void);

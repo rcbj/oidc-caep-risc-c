@@ -5,6 +5,7 @@
 
 #include <openssl/evp.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -19,7 +20,25 @@
 #include "json.hpp"
 #include "util.hpp"
 
+#ifdef IYA_OIDC_HAS_PEP
+#include "pep_wire.hpp"
+#else
 namespace iya {
+// This build has no embedded PEP (IYA_OIDC_PEP=OFF): a relying party never
+// holds one, and a pep section is refused at load.
+struct PepBox {};
+}  // namespace iya
+#endif
+
+namespace iya {
+
+bool HasEmbeddedPep() {
+#ifdef IYA_OIDC_HAS_PEP
+  return true;
+#else
+  return false;
+#endif
+}
 namespace {
 
 const char *kDefaultScopes = "openid profile email offline_access ssf.read ssf.manage";
@@ -491,25 +510,35 @@ J Resolve(const J &raw, const std::string &base) {
   std::string tls_ca;
   bool has_ca = ReadTrust(raw.find("tlsCa"), base, tls_ca);
   std::string post = Trim(FirstString(raw, {"postLogoutRedirectUri", "post_logout_redirect_uri"}));
+  const J *ssf_raw = raw.find("ssf");
+  if (ssf_raw && ssf_raw->type == JType::Object) {
+    const J *add = ssf_raw->find("addSubjects");
+    if (add && add->type != JType::Null && add->type != JType::Bool)
+      throw OidcError("config", "ssf.addSubjects must be true or false");
+  } else if (ssf_raw && ssf_raw->type != JType::Null) {
+    throw OidcError("config", "ssf must be an object");
+  }
   J ssf;
   bool has_ssf = false;
-  if (signals) {
-    const J *doc = raw.find("ssf");
-    if (doc && doc->type == JType::Object) {
-      const J *tr = doc->find("transmitter");
-      std::string transmitter = tr ? Trim(Sprint(tr)) : std::string();
-      if (tr && tr->type != JType::Null && !transmitter.empty()) {
-        transmitter = TrimRightSlash(transmitter);
-        if (!StartsWith(transmitter, "http://") && !StartsWith(transmitter, "https://"))
-          throw OidcError("config", "ssf.transmitter must be an http(s) URL");
-        ssf = J::obj();
-        ssf.set("transmitter", J::str(transmitter));
-        const J *poll = doc->find("pollIntervalMs");
-        if (Truthy(poll)) ssf.set("pollIntervalMs", *poll);
-        has_ssf = true;
-      }
+  if (signals && ssf_raw && ssf_raw->type == JType::Object) {
+    const J *tr = ssf_raw->find("transmitter");
+    std::string transmitter = tr ? Trim(Sprint(tr)) : std::string();
+    if (tr && tr->type != JType::Null && !transmitter.empty()) {
+      transmitter = TrimRightSlash(transmitter);
+      if (!StartsWith(transmitter, "http://") && !StartsWith(transmitter, "https://"))
+        throw OidcError("config", "ssf.transmitter must be an http(s) URL");
+      ssf = J::obj();
+      ssf.set("transmitter", J::str(transmitter));
+      const J *poll = ssf_raw->find("pollIntervalMs");
+      if (Truthy(poll)) ssf.set("pollIntervalMs", *poll);
+      const J *add = ssf_raw->find("addSubjects");
+      if (add && add->type == JType::Bool) ssf.set("addSubjects", *add);
+      has_ssf = true;
     }
   }
+  const J *pep = raw.find("pep");
+  if (pep && pep->type != JType::Null && pep->type != JType::Object)
+    throw OidcError("config", "pep must be an object");
   std::string checked_redirect = CheckRedirect(redirect, "redirectUri");
   J out = J::obj();
   if (!issuer.empty()) out.set("issuer", J::str(issuer));
@@ -549,6 +578,7 @@ J Resolve(const J &raw, const std::string &base) {
   if (has_ca) out.set("tlsCa", J::str(tls_ca));
   if (!signals) out.set("signals", J::boolean(false));
   if (has_ssf) out.set("ssf", ssf);
+  if (pep && pep->type == JType::Object) out.set("pep", *pep);
   return out;
 }
 
@@ -885,6 +915,18 @@ SessionTokens TokensOf(const Login &login) {
   return tokens;
 }
 
+// One per session while a refresh or a sign-out of it is under way.
+// refresh: one refresh of this session at a time (other sessions refresh in
+// parallel), so a rotated refresh token is not spent twice. state: a store read
+// that starts a refresh, the write that ends it, and a sign-out are one at a
+// time, and removals counts the sign-outs, so a refresh that a sign-out
+// overtook does not put the session back.
+struct SessionSlot {
+  std::mutex refresh;
+  std::mutex state;
+  uint64_t removals = 0;
+};
+
 }  // namespace
 
 struct RelyingParty::Impl {
@@ -905,7 +947,10 @@ struct RelyingParty::Impl {
   double cc_until = 0;
   bool cc_set = false;
   std::shared_ptr<SessionStore> sessions = std::make_shared<MemorySessionStore>();
-  std::mutex refresh_mu;
+  KeyedSlots<SessionSlot> session_slots;
+  // One JWKS fetch in flight; callers that arrive meanwhile take its result.
+  SingleFlight<std::vector<J>> jwks_flight;
+  std::unique_ptr<PepBox> pep;
 
   ~Impl() {
     FreeKey(key);
@@ -924,11 +969,13 @@ struct RelyingParty::Impl {
       std::lock_guard<std::mutex> lock(mu);
       if (!force && jwks_set) return jwks;
     }
-    auto fetched = FetchJWKS(Sprint(metadata.find("jwks_uri")), Ca());
-    std::lock_guard<std::mutex> lock(mu);
-    jwks = fetched;
-    jwks_set = true;
-    return jwks;
+    return jwks_flight.Do([this] {
+      auto fetched = FetchJWKS(Sprint(metadata.find("jwks_uri")), Ca());
+      std::lock_guard<std::mutex> lock(mu);
+      jwks = fetched;
+      jwks_set = true;
+      return fetched;
+    });
   }
 
   Checks BuildChecks(const Checks &extra) {
@@ -1281,6 +1328,22 @@ std::unique_ptr<RelyingParty> RelyingParty::Make(const std::string &resolved_jso
     impl->dpop_jwk = PublicJWKOfP256(impl->dpop_key);
     impl->dpop_jkt = JWKThumbprint(impl->dpop_jwk);
   }
+#ifdef IYA_OIDC_HAS_PEP
+  try {
+    impl->pep = BuildPep(config, metadata);
+    if (impl->pep) RefuseSharedDpop(*impl->pep, Sprint(config.find("dpopKeyPem")), impl->dpop_jkt);
+    if (impl->pep) impl->pep->pep.Start();
+  } catch (const iya::pep::PepError &e) {
+    throw OidcError("config", e.message.empty() ? std::string(e.what()) : e.message);
+  }
+#else
+  {
+    const J *section = config.find("pep");
+    if (section && section->type != JType::Null)
+      throw OidcError("config",
+                      "pep is configured, and this build has no embedded PEP (build with -DIYA_OIDC_PEP=ON)");
+  }
+#endif
   impl->config = std::move(config);
   impl->metadata = std::move(metadata);
   return std::unique_ptr<RelyingParty>(new RelyingParty(std::move(impl)));
@@ -1502,7 +1565,7 @@ Access RelyingParty::ClientCredentials(const std::string &scope_in) {
   return token;
 }
 
-std::string RelyingParty::UserInfoSubject(const std::string &access_token, const std::string &expected_sub) {
+std::string RelyingParty::UserInfo(const std::string &access_token, const std::string &expected_sub) {
   if (expected_sub.empty()) throw OidcError("validation", "userinfo needs the subject to check the response against");
   std::string endpoint = Sprint(impl_->metadata.find("userinfo_endpoint"));
   if (endpoint.empty()) throw OidcError("discovery", "the provider has no userinfo_endpoint");
@@ -1510,24 +1573,27 @@ std::string RelyingParty::UserInfoSubject(const std::string &access_token, const
       impl_->Resource("GET", endpoint, access_token, {{"accept", "application/json, application/jwt"}}, nullptr, "protocol");
   if (answer.status == 401) throw OidcError("protocol", "userinfo refused the access token", "invalid_token");
   if (answer.status != 200) throw OidcError("protocol", Fmt("userinfo answered %d", answer.status));
+  J body;
   if (ToLower(answer.content_type).find("application/jwt") != std::string::npos) {
     Checks extra;
     extra.algorithms = impl_->algs;
     extra.relax_typ = true;
-    J claims = impl_->IdToken(Trim(answer.body), extra);
-    if (Sprint(claims.find("sub")) != expected_sub)
-      throw OidcError("validation", "userinfo sub does not match the ID token sub");
-    return Sprint(claims.find("sub"));
-  }
-  J body;
-  try {
-    body = Parse(answer.body);
-  } catch (const std::exception &) {
-    throw OidcError("protocol", "userinfo did not answer JSON");
+    body = impl_->IdToken(Trim(answer.body), extra);
+  } else {
+    try {
+      body = Parse(answer.body);
+    } catch (const std::exception &) {
+      throw OidcError("protocol", "userinfo did not answer JSON");
+    }
   }
   if (body.type != JType::Object) throw OidcError("validation", "userinfo did not answer a JSON object");
   if (Sprint(body.find("sub")) != expected_sub)
     throw OidcError("validation", "userinfo sub does not match the ID token sub");
+  return Stringify(body);
+}
+
+std::string RelyingParty::UserInfoSubject(const std::string &access_token, const std::string &expected_sub) {
+  J body = Parse(UserInfo(access_token, expected_sub));
   return Sprint(body.find("sub"));
 }
 
@@ -1575,13 +1641,27 @@ Access RelyingParty::SessionAccessToken(const std::string &session_id) {
   if (!store->Get(session_id, tokens)) throw OidcError("validation", "there is no signed-in session " + session_id);
   Access access;
   if (fresh(tokens, access)) return access;
-  // One refresh at a time, so a rotated refresh token is not spent twice; a
-  // caller that waited finds the entry the first one wrote.
-  std::lock_guard<std::mutex> lock(impl_->refresh_mu);
-  if (!store->Get(session_id, tokens)) throw OidcError("validation", "there is no signed-in session " + session_id);
+  // One refresh of this session at a time, so a rotated refresh token is not
+  // spent twice; a caller that waited finds the entry the first one wrote.
+  // Other sessions refresh in parallel.
+  KeyedSlots<SessionSlot>::Hold slot(impl_->session_slots, session_id);
+  std::lock_guard<std::mutex> one(slot->refresh);
+  uint64_t removals = 0;
+  bool present = false;
+  {
+    std::lock_guard<std::mutex> lock(slot->state);
+    removals = slot->removals;
+    present = store->Get(session_id, tokens);
+  }
+  if (!present) throw OidcError("validation", "there is no signed-in session " + session_id);
   if (fresh(tokens, access)) return access;
+  // Removes the entry this refresh read, unless a sign-out already did.
+  auto drop = [&] {
+    std::lock_guard<std::mutex> lock(slot->state);
+    if (slot->removals == removals) store->Remove(session_id);
+  };
   if (tokens.refresh_token.empty()) {
-    store->Remove(session_id);
+    drop();
     throw OidcError("protocol", "the session's access token expired and there is no refresh token", "invalid_grant");
   }
   Login previous;
@@ -1593,10 +1673,16 @@ Access RelyingParty::SessionAccessToken(const std::string &session_id) {
   try {
     renewed = Refresh(tokens.refresh_token, "", &previous);
   } catch (...) {
-    store->Remove(session_id);
+    drop();
     throw;
   }
-  store->Put(session_id, TokensOf(renewed));
+  {
+    // A sign-out while the refresh ran wins: the session stays removed.
+    std::lock_guard<std::mutex> lock(slot->state);
+    if (slot->removals != removals)
+      throw OidcError("validation", "the session " + session_id + " was signed out while its token was refreshed");
+    store->Put(session_id, TokensOf(renewed));
+  }
   access.access_token = renewed.access_token;
   access.token_type = renewed.token_type;
   access.scope = renewed.scope;
@@ -1607,6 +1693,9 @@ Access RelyingParty::SessionAccessToken(const std::string &session_id) {
 
 void RelyingParty::RemoveSession(const std::string &session_id) {
   if (session_id.empty()) return;
+  KeyedSlots<SessionSlot>::Hold slot(impl_->session_slots, session_id);
+  std::lock_guard<std::mutex> lock(slot->state);
+  slot->removals++;
   impl_->Sessions()->Remove(session_id);
 }
 
@@ -1659,6 +1748,284 @@ int RelyingParty::poll_interval_ms() const {
   return static_cast<int>(v);
 }
 
+namespace {
+
+J ClaimsOf(const Login &login) {
+  if (login.claims_json.empty()) return J::obj();
+  try {
+    J doc = Parse(login.claims_json);
+    if (doc.type == JType::Object) return doc;
+  } catch (const std::exception &) {
+  }
+  return J::obj();
+}
+
+[[maybe_unused]] std::string SubjectIdOf(const Login &login) {
+  std::string username = ClaimString(ClaimsOf(login), "username");
+  if (!username.empty()) return username;
+  if (!login.preferred_username.empty()) return login.preferred_username;
+  return login.subject;
+}
+
+PepDecision Answer(const char *kind, const std::string &why) {
+  PepDecision out;
+  out.kind = kind;
+  out.why = why;
+  out.http_status = 403;
+  out.permit = false;
+  return out;
+}
+
+// A *_json member of PepAccess: "" is {}, anything else must be an object.
+J AccessObject(const std::string &text, const char *what) {
+  if (text.empty()) return J::obj();
+  J doc;
+  try {
+    doc = Parse(text);
+  } catch (const std::exception &) {
+    throw OidcError("config", std::string("access.") + what + " is not JSON");
+  }
+  if (doc.type != JType::Object) throw OidcError("config", std::string("access.") + what + " must be a JSON object");
+  return doc;
+}
+
+#ifdef IYA_OIDC_HAS_PEP
+std::vector<PepObligation> FromObligations(const std::vector<iya::pep::Obligation> &list) {
+  std::vector<PepObligation> out;
+  out.reserve(list.size());
+  for (const iya::pep::Obligation &one : list) {
+    PepObligation copy;
+    copy.id = one.id;
+    copy.type = one.kind;
+    copy.properties_json = iya::pep::Stringify(one.properties);
+    out.push_back(std::move(copy));
+  }
+  return out;
+}
+
+PepDecision FromDecision(const iya::pep::Decision &decision) {
+  PepDecision out;
+  if (decision.kind == iya::pep::DecisionKind::Permit) out.kind = "permit";
+  else if (decision.kind == iya::pep::DecisionKind::Deny) out.kind = "deny";
+  else out.kind = "unavailable";
+  out.why = decision.why;
+  out.http_status = decision.HttpStatus();
+  out.permit = decision.IsPermit();
+  if (out.permit) {
+    out.obligations = FromObligations(decision.obligations);
+    out.advice = FromObligations(decision.advice);
+  }
+  return out;
+}
+
+iya::pep::J ToPep(const J &doc) {
+  try {
+    return iya::pep::Parse(Stringify(doc));
+  } catch (const std::exception &) {
+    return iya::pep::J::obj();
+  }
+}
+
+J Millis(const std::optional<std::chrono::milliseconds> &value) {
+  if (!value) return J();
+  return J::integer(static_cast<int64_t>(value->count()));
+}
+
+J Count(uint64_t value) { return J::integer(static_cast<int64_t>(value)); }
+#endif
+
+}  // namespace
+
+PepDecision RelyingParty::Decide(const Login &login, const std::string &action, const std::string &resource_type,
+                                 const std::string &resource_id, const std::string &userinfo_json) {
+  PepAccess access;
+  access.action = action;
+  access.resource_type = resource_type;
+  access.resource_id = resource_id;
+  return Decide(login, access, userinfo_json);
+}
+
+PepDecision RelyingParty::Decide(const Login &login, const PepAccess &asked, const std::string &userinfo_json) {
+  J action_properties = AccessObject(asked.action_properties_json, "action_properties_json");
+  J resource_properties = AccessObject(asked.resource_properties_json, "resource_properties_json");
+  J context = AccessObject(asked.context_json, "context_json");
+  if (!impl_->pep) return Answer("unavailable", "no pep section is configured");
+#ifdef IYA_OIDC_HAS_PEP
+  std::string id = SubjectIdOf(login);
+  if (id.empty()) return Answer("deny", "no signed-in session");
+  J props = ClaimsOf(login);
+  if (!userinfo_json.empty()) {
+    try {
+      J extra = Parse(userinfo_json);
+      if (extra.type == JType::Object) {
+        for (const auto &kv : extra.o) props.set(kv.first, kv.second);
+      }
+    } catch (const std::exception &) {
+    }
+  }
+  iya::pep::Subject subject = iya::pep::Subject::User(id, ToPep(props));
+  iya::pep::Access access = iya::pep::Access::Of(asked.action, asked.resource_type, asked.resource_id);
+  access.action_properties = ToPep(action_properties);
+  access.resource_properties = ToPep(resource_properties);
+  access.context = ToPep(context);
+  return FromDecision(impl_->pep->pep.Decide(subject, access));
+#else
+  (void)login;
+  (void)userinfo_json;
+  return Answer("unavailable", "no pep section is configured");
+#endif
+}
+
+PepDecision RelyingParty::DecideSession(const std::string &session_id, const PepAccess &access,
+                                        const std::string &userinfo_json) {
+  AccessObject(access.action_properties_json, "action_properties_json");
+  AccessObject(access.resource_properties_json, "resource_properties_json");
+  AccessObject(access.context_json, "context_json");
+  SessionTokens tokens;
+  if (session_id.empty() || !impl_->Sessions()->Get(session_id, tokens))
+    return Answer("deny", "no signed-in session");
+  Login login;
+  login.subject = tokens.subject;
+  login.claims_json = tokens.claims_json;
+  login.session_id = session_id;
+  J claims = ClaimsOf(login);
+  login.preferred_username = ClaimString(claims, "preferred_username");
+  login.email = ClaimString(claims, "email");
+  login.acr = ClaimString(claims, "acr");
+  if (login.subject.empty()) login.subject = ClaimString(claims, "sub");
+  return Decide(login, access, userinfo_json);
+}
+
+bool RelyingParty::has_pep() const { return impl_->pep != nullptr; }
+
+std::string RelyingParty::PepStatusJSON() const {
+  J doc = J::obj();
+  if (!impl_->pep) return Stringify(doc);
+#ifdef IYA_OIDC_HAS_PEP
+  const iya::pep::PepConfig &cfg = impl_->pep->pep.Config();
+  iya::pep::Status status = impl_->pep->pep.GetStatus();
+  doc.set("name", J::str(status.name));
+  doc.set("mode", J::str(iya::pep::ModeName(status.mode)));
+  doc.set("application", J::str(status.application));
+  doc.set("clientId", J::str(cfg.client_id));
+  doc.set("registered", J::boolean(status.registered));
+  doc.set("running", J::boolean(status.running));
+  doc.set("holdsPolicy", J::boolean(status.holds_policy));
+  doc.set("policyCount", Count(status.policy_count));
+  doc.set("syncToken", J::str(status.sync_token));
+  doc.set("decisions", Count(status.decisions));
+  doc.set("allowed", Count(status.allowed));
+  doc.set("refused", Count(status.refused));
+  doc.set("unavailable", Count(status.unavailable));
+  doc.set("undischargeable", Count(status.undischargeable));
+  doc.set("eventStream", J::str(iya::pep::EventStreamName(status.event_stream)));
+  doc.set("lastError", status.last_error.empty() ? J() : J::str(status.last_error));
+  doc.set("keyThumbprint", J::str(status.key_thumbprint));
+  doc.set("pdpUrl", J::str(status.pdp_url));
+  doc.set("protocolVersion", J::integer(status.protocol_version));
+  doc.set("uptimeMs", Millis(status.uptime));
+  doc.set("sincePolicyUpdateMs", Millis(status.since_policy_update));
+  doc.set("sinceLastPullMs", Millis(status.since_last_pull));
+  doc.set("untilNextPullMs", Millis(status.until_next_pull));
+  doc.set("sinceLastHeartbeatMs", Millis(status.since_last_heartbeat));
+  doc.set("untilNextHeartbeatMs", Millis(status.until_next_heartbeat));
+  doc.set("sinceLastEventMs", Millis(status.since_last_event));
+  doc.set("catalogueToken", J::str(status.catalogue_token));
+  doc.set("catalogueSubjectProperties", Count(status.catalogue_subject_properties));
+  doc.set("pulls", Count(status.pulls));
+  doc.set("pullsChanged", Count(status.pulls_changed));
+  doc.set("pullFailures", Count(status.pull_failures));
+  doc.set("heartbeats", Count(status.heartbeats));
+  doc.set("heartbeatFailures", Count(status.heartbeat_failures));
+  doc.set("registrations", Count(status.registrations));
+  doc.set("eventsReceived", Count(status.events_received));
+  doc.set("eventsIgnored", Count(status.events_ignored));
+  doc.set("recordsQueued", Count(status.records_queued));
+  doc.set("recordsShipped", Count(status.records_shipped));
+  doc.set("recordsDropped", Count(status.records_dropped));
+  doc.set("permitCacheEntries", Count(status.permit_cache_entries));
+  doc.set("permitCacheHits", Count(status.permit_cache_hits));
+  doc.set("meanDecisionMicros", Count(status.mean_decision_micros));
+  doc.set("maxDecisionMicros", Count(status.max_decision_micros));
+  doc.set("signals", J::boolean(cfg.signals));
+  doc.set("pollIntervalMs", Count(cfg.poll_interval_ms));
+  doc.set("fallbackPollMs", Count(cfg.fallback_poll_ms));
+  doc.set("heartbeatIntervalMs", Count(cfg.heartbeat_interval_ms));
+  doc.set("decisionRecords", J::boolean(cfg.decision_records));
+  doc.set("permitCacheMs", Count(cfg.permit_cache_ms));
+  doc.set("timeoutMs", Count(cfg.timeout_ms));
+  doc.set("tlsCaSet", J::boolean(cfg.tls_ca.find("-----BEGIN") != std::string::npos));
+#endif
+  return Stringify(doc);
+}
+
+bool RelyingParty::add_subjects() const {
+  const J *ssf = impl_->config.find("ssf");
+  if (!ssf || ssf->type != JType::Object) return true;
+  const J *add = ssf->find("addSubjects");
+  if (add && add->type == JType::Bool) return add->b;
+  return true;
+}
+
+bool RelyingParty::PepWantsEvents() const {
+  if (!impl_->pep) return false;
+#ifdef IYA_OIDC_HAS_PEP
+  const iya::pep::PepConfig &cfg = impl_->pep->pep.Config();
+  return cfg.mode == iya::pep::Mode::Local || cfg.permit_cache_ms > 0;
+#else
+  return false;
+#endif
+}
+
+bool RelyingParty::PepUsesSignals() const {
+#ifdef IYA_OIDC_HAS_PEP
+  return impl_->pep && impl_->pep->pep.Config().signals;
+#else
+  return false;
+#endif
+}
+
+std::string RelyingParty::PepApplication() const {
+  if (!impl_->pep) return {};
+#ifdef IYA_OIDC_HAS_PEP
+  return impl_->pep->pep.Config().application;
+#else
+  return {};
+#endif
+}
+
+void RelyingParty::ReportPepStream(const std::string &state) {
+  // As oidc-caep-risc-rust (ssf.rs report_pep_stream): whenever the PEP wants
+  // events. Its signals flag says whether it may wait for them, which the PEP
+  // itself reads; the stream's state is reported either way.
+  if (!impl_->pep || !PepWantsEvents()) return;
+#ifdef IYA_OIDC_HAS_PEP
+  iya::pep::EventStream next = iya::pep::EventStream::None;
+  if (state == "requested") next = iya::pep::EventStream::Requested;
+  else if (state == "excluded") next = iya::pep::EventStream::Excluded;
+  else if (state == "down") next = iya::pep::EventStream::Down;
+  else if (state == "none") next = iya::pep::EventStream::None;
+  else return;
+  impl_->pep->pep.SetEventStream(next);
+#else
+  (void)state;
+#endif
+}
+
+void RelyingParty::OnPepPolicy(const std::string &event_json) {
+  if (!impl_->pep || !PepWantsEvents()) return;
+#ifdef IYA_OIDC_HAS_PEP
+  try {
+    iya::pep::J doc = iya::pep::Parse(event_json.empty() ? "{}" : event_json);
+    impl_->pep->pep.OnPolicyEvent(doc);
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "ssf: pep policy event: %s\n", e.what());
+  }
+#else
+  (void)event_json;
+#endif
+}
+
 SignalsReceiver::Options SignalsOptionsFor(RelyingParty &rp, const std::string &scope_in) {
   std::string scope = scope_in.empty() ? "ssf.manage" : scope_in;
   SignalsReceiver::Options opts;
@@ -1672,6 +2039,7 @@ SignalsReceiver::Options SignalsOptionsFor(RelyingParty &rp, const std::string &
   };
   opts.tls_ca = rp.tls_ca();
   opts.poll_interval_ms = rp.poll_interval_ms();
+  opts.relying_party = &rp;
   return opts;
 }
 

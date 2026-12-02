@@ -8,8 +8,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <list>
+#include <sstream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -54,12 +58,75 @@ char *Dup(const std::string &s) {
   return out;
 }
 
+// A decision's obligations or advice as a JSON array of {id, type, properties}.
+char *ObligationsJson(const std::vector<iya::PepObligation> &list) {
+  iya::J out = iya::J::arr();
+  for (const iya::PepObligation &one : list) {
+    iya::J item = iya::J::obj();
+    item.set("id", iya::J::str(one.id));
+    item.set("type", iya::J::str(one.type));
+    iya::J properties = iya::J::obj();
+    try {
+      properties = iya::Parse(one.properties_json.empty() ? "{}" : one.properties_json);
+    } catch (const std::exception &) {
+      properties = iya::J::obj();
+    }
+    item.set("properties", properties);
+    out.a.push_back(std::move(item));
+  }
+  std::string text = iya::Stringify(out);
+  char *copy = new char[text.size() + 1];
+  std::memcpy(copy, text.data(), text.size());
+  copy[text.size()] = '\0';
+  return copy;
+}
+
+// with_lists: the obligations and advice too (the caller frees them with
+// iya_oidc_decision_free); iya_oidc_decide leaves them NULL.
+void FillDecision(const iya::PepDecision &decision, iya_oidc_decision *out, bool with_lists) {
+  if (!out) return;
+  std::memset(out, 0, sizeof *out);
+  std::snprintf(out->kind, sizeof out->kind, "%s", decision.kind.c_str());
+  std::snprintf(out->why, sizeof out->why, "%s", decision.why.c_str());
+  out->http_status = decision.http_status;
+  out->permit = decision.permit ? 1 : 0;
+  if (with_lists) {
+    out->obligations_json = ObligationsJson(decision.obligations);
+    out->advice_json = ObligationsJson(decision.advice);
+  }
+}
+
 struct RpWrap {
   std::unique_ptr<iya::RelyingParty> rp;
+  // Set once when the handle is made and never written again, so
+  // iya_oidc_dpop_jkt hands out a pointer every thread may read.
   std::string jkt;
 };
 
 std::string Str(const char *s) { return s ? s : ""; }
+
+iya::PepAccess AccessOf(const iya_oidc_access *in) {
+  if (!in) throw iya::OidcError("config", "access is required");
+  iya::PepAccess access;
+  access.action = Str(in->action);
+  access.resource_type = Str(in->resource_type);
+  access.resource_id = Str(in->resource_id);
+  access.action_properties_json = Str(in->action_properties_json);
+  access.resource_properties_json = Str(in->resource_properties_json);
+  access.context_json = Str(in->context_json);
+  return access;
+}
+
+// A receiver option's trust anchors: PEM text as given, otherwise a file.
+std::string TrustOf(const char *value) {
+  std::string text = Str(value);
+  if (text.empty() || text.find("-----BEGIN") != std::string::npos) return text;
+  std::ifstream in(text, std::ios::binary);
+  if (!in) throw iya::OidcError("config", "tls_ca names a file that cannot be read: " + text);
+  std::ostringstream body;
+  body << in.rdbuf();
+  return body.str();
+}
 
 // A C session store behind the C++ interface; entries cross as JSON.
 class CSessionStore : public iya::SessionStore {
@@ -132,7 +199,11 @@ struct EventSink {
 struct RxWrap {
   std::unique_ptr<iya::SignalsReceiver> rx;
   iya::RelyingParty *rp = nullptr;
-  std::string stream_id;
+  // Every stream id iya_oidc_receiver_stream_id has handed out, each kept
+  // unchanged until the handle is freed, so a pointer one thread holds is never
+  // rewritten by another thread's call.
+  std::mutex ids_mu;
+  std::list<std::string> stream_ids;
   iya_oidc_on_end_fn on_end = nullptr;
   void *on_end_user = nullptr;
   std::vector<EventSink> sinks;
@@ -225,6 +296,7 @@ int iya_oidc_create(const char *config_json, iya_oidc_rp **out, iya_oidc_error *
     if (out) {
       auto *wrap = new RpWrap();
       wrap->rp = std::move(rp);
+      wrap->jkt = wrap->rp->dpop_jkt();
       *out = reinterpret_cast<iya_oidc_rp *>(wrap);
     }
     return IYA_OIDC_OK;
@@ -241,6 +313,7 @@ int iya_oidc_open_file(const char *path, iya_oidc_rp **out, iya_oidc_error *err)
     if (out) {
       auto *wrap = new RpWrap();
       wrap->rp = std::move(rp);
+      wrap->jkt = wrap->rp->dpop_jkt();
       *out = reinterpret_cast<iya_oidc_rp *>(wrap);
     }
     return IYA_OIDC_OK;
@@ -429,6 +502,93 @@ int iya_oidc_userinfo(iya_oidc_rp *rp, const char *access_token, const char *exp
   }
 }
 
+int iya_oidc_decide(iya_oidc_rp *rp, const iya_oidc_login *login, const char *action, const char *resource_type,
+                    const char *resource_id, const char *userinfo_json, iya_oidc_decision *out, iya_oidc_error *err) {
+  try {
+    auto *wrap = reinterpret_cast<RpWrap *>(rp);
+    if (!wrap || !wrap->rp) {
+      iya::OidcError e("validation", "relying party is null");
+      return FailOidc(err, e);
+    }
+    iya::Login who;
+    if (login) who = reinterpret_cast<const LoginWrap *>(login)->login;
+    iya::PepDecision decision =
+        wrap->rp->Decide(who, Str(action), Str(resource_type), Str(resource_id), Str(userinfo_json));
+    FillDecision(decision, out, false);
+    return IYA_OIDC_OK;
+  } catch (const iya::OidcError &e) {
+    return FailOidc(err, e);
+  } catch (const std::exception &e) {
+    return FailOther(err, e);
+  }
+}
+
+int iya_oidc_decide_access(iya_oidc_rp *rp, const iya_oidc_login *login, const iya_oidc_access *access,
+                           const char *userinfo_json, iya_oidc_decision *out, iya_oidc_error *err) {
+  if (out) std::memset(out, 0, sizeof *out);
+  try {
+    auto *wrap = reinterpret_cast<RpWrap *>(rp);
+    if (!wrap || !wrap->rp) {
+      iya::OidcError e("validation", "relying party is null");
+      return FailOidc(err, e);
+    }
+    iya::PepAccess asked = AccessOf(access);
+    iya::Login who;
+    if (login) who = reinterpret_cast<const LoginWrap *>(login)->login;
+    FillDecision(wrap->rp->Decide(who, asked, Str(userinfo_json)), out, true);
+    return IYA_OIDC_OK;
+  } catch (const iya::OidcError &e) {
+    return FailOidc(err, e);
+  } catch (const std::exception &e) {
+    return FailOther(err, e);
+  }
+}
+
+int iya_oidc_decide_session(iya_oidc_rp *rp, const char *session_id, const iya_oidc_access *access,
+                            const char *userinfo_json, iya_oidc_decision *out, iya_oidc_error *err) {
+  if (out) std::memset(out, 0, sizeof *out);
+  try {
+    auto *wrap = reinterpret_cast<RpWrap *>(rp);
+    if (!wrap || !wrap->rp) {
+      iya::OidcError e("validation", "relying party is null");
+      return FailOidc(err, e);
+    }
+    iya::PepAccess asked = AccessOf(access);
+    FillDecision(wrap->rp->DecideSession(Str(session_id), asked, Str(userinfo_json)), out, true);
+    return IYA_OIDC_OK;
+  } catch (const iya::OidcError &e) {
+    return FailOidc(err, e);
+  } catch (const std::exception &e) {
+    return FailOther(err, e);
+  }
+}
+
+void iya_oidc_decision_free(iya_oidc_decision *decision) {
+  if (!decision) return;
+  delete[] decision->obligations_json;
+  delete[] decision->advice_json;
+  decision->obligations_json = nullptr;
+  decision->advice_json = nullptr;
+}
+
+int iya_oidc_pep_status(const iya_oidc_rp *rp, char **json_out, iya_oidc_error *err) {
+  try {
+    auto *wrap = reinterpret_cast<const RpWrap *>(rp);
+    if (!wrap || !wrap->rp || !json_out) {
+      iya::OidcError e("config", "relying party and json_out are required");
+      return FailOidc(err, e);
+    }
+    *json_out = Dup(wrap->rp->PepStatusJSON());
+    return IYA_OIDC_OK;
+  } catch (const iya::OidcError &e) {
+    return FailOidc(err, e);
+  } catch (const std::exception &e) {
+    return FailOther(err, e);
+  }
+}
+
+int iya_oidc_pep_built(void) { return iya::HasEmbeddedPep() ? 1 : 0; }
+
 char *iya_oidc_end_session_url(iya_oidc_rp *rp, const char *id_token, const char *state) {
   auto *wrap = reinterpret_cast<RpWrap *>(rp);
   if (!wrap || !wrap->rp) return nullptr;
@@ -563,9 +723,8 @@ int iya_oidc_dpop(const iya_oidc_rp *rp) {
 }
 
 const char *iya_oidc_dpop_jkt(const iya_oidc_rp *rp) {
-  auto *wrap = reinterpret_cast<RpWrap *>(const_cast<iya_oidc_rp *>(rp));
+  auto *wrap = reinterpret_cast<const RpWrap *>(rp);
   if (!wrap || !wrap->rp) return "";
-  wrap->jkt = wrap->rp->dpop_jkt();
   return wrap->jkt.c_str();
 }
 
@@ -640,6 +799,65 @@ int iya_oidc_receiver_new_for_rp(const char *transmitter, iya_oidc_on_end_fn on_
   }
 }
 
+void iya_oidc_receiver_options_init(iya_oidc_receiver_options *options) {
+  if (!options) return;
+  std::memset(options, 0, sizeof *options);
+  options->add_subjects = 1;
+}
+
+int iya_oidc_receiver_create(const iya_oidc_receiver_options *options, iya_oidc_on_end_fn on_end, void *user,
+                             iya_oidc_receiver **out, iya_oidc_error *err) {
+  RxWrap *box = nullptr;
+  try {
+    if (!options) throw iya::OidcError("config", "receiver options are required");
+    if (options->tls_cert && options->tls_cert[0])
+      throw iya::OidcError("config",
+                           "tls_cert is not supported: the receiver authenticates with the relying party's token");
+    if (options->tls_key && options->tls_key[0])
+      throw iya::OidcError("config",
+                           "tls_key is not supported: the receiver authenticates with the relying party's token");
+    auto *party = reinterpret_cast<RpWrap *>(options->pep_of);
+    if (party && !party->rp) throw iya::OidcError("config", "pep_of is not a relying party");
+    box = new RxWrap();
+    box->on_end = on_end;
+    box->on_end_user = user;
+    iya::SignalsReceiver::Options opts;
+    if (party) {
+      box->rp = party->rp.get();
+      opts = iya::SignalsOptionsFor(*party->rp, Str(options->scope));
+    } else if (options->authorization && options->authorization[0]) {
+      std::string header = options->authorization;
+      opts.headers = [header] { return std::map<std::string, std::string>{{"Authorization", header}}; };
+    }
+    std::string ca = TrustOf(options->tls_ca);
+    if (!ca.empty()) opts.tls_ca = ca;
+    if (options->poll_interval_ms > 0) opts.poll_interval_ms = options->poll_interval_ms;
+    opts.description = Str(options->description);
+    opts.add_subjects = options->add_subjects != 0;
+    box->rx = iya::SignalsReceiver::New(
+        Str(options->transmitter),
+        [box](const std::vector<std::string> &ids, const iya::SignalEvent &) {
+          if (box->rp)
+            for (const auto &id : ids) box->rp->RemoveSession(id);
+          if (!box->on_end) return;
+          std::vector<const char *> ptrs;
+          ptrs.reserve(ids.size());
+          for (const auto &id : ids) ptrs.push_back(id.c_str());
+          box->on_end(ptrs.empty() ? nullptr : ptrs.data(), ptrs.size(), box->on_end_user);
+        },
+        opts);
+    if (out) *out = reinterpret_cast<iya_oidc_receiver *>(box);
+    else delete box;
+    return IYA_OIDC_OK;
+  } catch (const iya::OidcError &e) {
+    delete box;
+    return FailOidc(err, e);
+  } catch (const std::exception &e) {
+    delete box;
+    return FailOther(err, e);
+  }
+}
+
 int iya_oidc_receiver_on(iya_oidc_receiver *rx, const char *event_type, iya_oidc_on_event_fn fn, void *user,
                          iya_oidc_error *err) {
   try {
@@ -670,7 +888,6 @@ int iya_oidc_receiver_start(iya_oidc_receiver *rx, iya_oidc_error *err) {
       return FailOidc(err, e);
     }
     box->rx->Start();
-    box->stream_id = box->rx->stream_id();
     return IYA_OIDC_OK;
   } catch (const iya::OidcError &e) {
     return FailOidc(err, e);
@@ -737,9 +954,13 @@ int iya_oidc_receiver_verify(iya_oidc_receiver *rx, const char *state, iya_oidc_
 
 const char *iya_oidc_receiver_stream_id(iya_oidc_receiver *rx) {
   auto *box = reinterpret_cast<RxWrap *>(rx);
-  if (!box) return "";
-  if (box->rx) box->stream_id = box->rx->stream_id();
-  return box->stream_id.c_str();
+  if (!box || !box->rx) return "";
+  std::string id = box->rx->stream_id();
+  std::lock_guard<std::mutex> lock(box->ids_mu);
+  for (const auto &kept : box->stream_ids)
+    if (kept == id) return kept.c_str();
+  box->stream_ids.push_back(std::move(id));
+  return box->stream_ids.back().c_str();
 }
 
 void iya_oidc_receiver_free(iya_oidc_receiver *rx) { delete reinterpret_cast<RxWrap *>(rx); }

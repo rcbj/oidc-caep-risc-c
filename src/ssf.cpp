@@ -8,9 +8,12 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <initializer_list>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <thread>
 #include <utility>
 
@@ -27,6 +30,9 @@ const char *kCaep = "https://schemas.openid.net/secevent/caep/event-type/";
 const char *kRisc = "https://schemas.openid.net/secevent/risc/event-type/";
 const char *kSsf = "https://schemas.openid.net/secevent/ssf/event-type/";
 const char *kPoll = "urn:ietf:rfc:8936";
+// The embedded PEP's nudge (iya-pep's kPoliciesChangedEvent), spelled here so
+// the receiver builds without the PEP (IYA_OIDC_PEP=OFF).
+const char *kPoliciesChangedEvent = "urn:iya:sts:secevent:event-type:pep-policies-changed";
 
 struct EventName {
   const char *name;
@@ -310,7 +316,7 @@ struct SessionIndex {
     return nullptr;
   }
 
-  void Add(J session) {
+  std::optional<J> Add(J session) {
     std::lock_guard<std::mutex> lock(mu);
     std::string local_id = Sprint(session.find("local_id"));
     if (static_cast<int>(sessions.size()) >= max && !Find(local_id)) {
@@ -341,20 +347,25 @@ struct SessionIndex {
     if (email && email->type == JType::String && !email->s.empty()) session.set("email", J::str(ToLower(email->s)));
     bool exists = Find(local_id) != nullptr;
     if (!exists) order.push_back(local_id);
+    std::optional<J> previous;
     if (exists) {
-      for (auto &kv : sessions)
-        if (kv.first == local_id) kv.second = std::move(session);
+      for (auto &kv : sessions) {
+        if (kv.first != local_id) continue;
+        previous = kv.second;
+        kv.second = std::move(session);
+      }
     } else {
       sessions.emplace_back(local_id, std::move(session));
     }
+    return previous;
   }
 
-  void Remove(const std::string &local_id) {
+  std::optional<J> Take(const std::string &local_id) {
     std::lock_guard<std::mutex> lock(mu);
-    bool found = false;
+    std::optional<J> gone;
     for (const auto &kv : sessions)
-      if (kv.first == local_id) found = true;
-    if (!found) return;
+      if (kv.first == local_id) gone = kv.second;
+    if (!gone) return std::nullopt;
     sessions.erase(std::remove_if(sessions.begin(), sessions.end(),
                                   [&](const std::pair<std::string, J> &kv) { return kv.first == local_id; }),
                    sessions.end());
@@ -362,6 +373,14 @@ struct SessionIndex {
     for (const auto &key : order)
       if (key != local_id) kept.push_back(key);
     order.swap(kept);
+    return gone;
+  }
+
+  std::vector<J> Live() {
+    std::lock_guard<std::mutex> lock(mu);
+    std::vector<J> out;
+    for (const auto &kv : sessions) out.push_back(kv.second);
+    return out;
   }
 
   std::vector<std::string> FindIf(const std::function<bool(const J &)> &match) {
@@ -403,6 +422,16 @@ struct Answer {
   J doc;
   std::string raw;
 };
+
+// One per subject while its Add or Remove Subject decision is being made.
+struct SubjectSlot {
+  std::mutex mu;
+};
+
+// The receiver whose poll this thread is running (and so whose callbacks it
+// calls), so Stop and PollOnce called from inside a callback do not wait for
+// themselves.
+thread_local const void *tl_polling = nullptr;
 
 }  // namespace
 
@@ -449,6 +478,13 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
   int poll_ms = 5000;
   int max_events = 50;
   SessionIndex index;
+  RelyingParty *relying_party = nullptr;
+  bool add_subjects = true;
+  // Subjects the transmitter accepted, by the stringified subject. The
+  // application subject is not recorded: it is never removed.
+  std::set<std::string> added;
+  // "requested" or "excluded" once the stream is known, restored after a poll.
+  std::string pep_stream;
 
   std::mutex mu;
   std::condition_variable cv;
@@ -460,11 +496,27 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
   double keys_at = 0;
   bool running = false;
   bool stop = false;
-  bool loop_exited = true;
+  // Polls under way (the background loop's or a PollOnce caller's). Stop waits
+  // for them, so no callback runs after Stop returns.
+  int active = 0;
+  std::thread loop_thread;
   std::vector<std::string> ack;
   std::vector<std::pair<std::string, ErrDoc>> errs;
   std::map<std::string, std::vector<std::function<void(const SignalEvent &)>>> handlers;
   std::shared_ptr<Flight> inflight;
+  // One Add or Remove Subject decision per subject at a time (Reconcile).
+  KeyedSlots<SubjectSlot> subject_slots;
+  // One transmitter JWKS fetch in flight.
+  SingleFlight<std::vector<J>> jwks_flight;
+
+  ~Impl() {
+    if (!loop_thread.joinable()) return;
+    // The last reference was dropped on the loop thread itself (Stop was
+    // called from inside a callback, so nothing could join it): it has
+    // finished its work and is returning, so let the handle go.
+    if (loop_thread.get_id() == std::this_thread::get_id()) loop_thread.detach();
+    else loop_thread.join();
+  }
 
   // One transmitter call. request_headers is asked again for each attempt, so a
   // DPoP proof is fresh and carries the nonce the transmitter last gave; on_response
@@ -533,24 +585,76 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
       std::lock_guard<std::mutex> lock(mu);
       if (!force && !keys.empty() && NowSec() - keys_at < 3600) return keys;
     }
-    std::string uri;
-    {
+    return jwks_flight.Do([this] {
+      std::string uri;
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        if (have_config) uri = Sprint(config.find("jwks_uri"));
+      }
+      Answer answer = Call("GET", uri, nullptr);
+      const J *list = answer.doc.type == JType::Object ? answer.doc.find("keys") : nullptr;
+      if (answer.status != 200 || !list || list->type != JType::Array)
+        throw OidcError("ssf", Fmt("the transmitter's JWKS answered %d", answer.status));
+      std::vector<J> got;
+      for (const J &item : list->a) {
+        if (item.type != JType::Object) throw OidcError("ssf", Fmt("the transmitter's JWKS answered %d", answer.status));
+        got.push_back(item);
+      }
       std::lock_guard<std::mutex> lock(mu);
-      if (have_config) uri = Sprint(config.find("jwks_uri"));
+      keys = got;
+      keys_at = NowSec();
+      return got;
+    });
+  }
+
+  void Note(const std::string &line) { std::fprintf(stderr, "%s\n", line.c_str()); }
+
+  // A reused poll stream can predate pep-policies-changed. PATCH the missing
+  // types. A refusal is logged and the stream is kept; the receiver still starts.
+  J WithRequestedEvents(J stream, const std::string &endpoint) {
+    const J *requested = stream.find("events_requested");
+    const J *delivered = stream.find("events_delivered");
+    const J *list = nullptr;
+    if (requested && requested->type == JType::Array) list = requested;
+    else if (delivered && delivered->type == JType::Array) list = delivered;
+    else return stream;
+    std::vector<std::string> have;
+    for (const J &item : list->a) have.push_back(Sprint(&item));
+    std::vector<std::string> missing;
+    for (const auto &one : events_requested) {
+      bool found = false;
+      for (const auto &got : have)
+        if (got == one) found = true;
+      if (!found) missing.push_back(one);
     }
-    Answer answer = Call("GET", uri, nullptr);
-    const J *list = answer.doc.type == JType::Object ? answer.doc.find("keys") : nullptr;
-    if (answer.status != 200 || !list || list->type != JType::Array)
-      throw OidcError("ssf", Fmt("the transmitter's JWKS answered %d", answer.status));
-    std::vector<J> got;
-    for (const J &item : list->a) {
-      if (item.type != JType::Object) throw OidcError("ssf", Fmt("the transmitter's JWKS answered %d", answer.status));
-      got.push_back(item);
+    if (missing.empty()) return stream;
+    std::vector<std::string> merged = have;
+    merged.insert(merged.end(), missing.begin(), missing.end());
+    J body = J::obj();
+    body.set("stream_id", J::str(Sprint(stream.find("stream_id"))));
+    J wanted = J::arr();
+    for (const auto &one : merged) wanted.a.push_back(J::str(one));
+    body.set("events_requested", wanted);
+    std::string stream_id = Sprint(stream.find("stream_id"));
+    std::string joined;
+    for (size_t i = 0; i < missing.size(); i++) {
+      if (i) joined += ", ";
+      joined += missing[i];
     }
-    std::lock_guard<std::mutex> lock(mu);
-    keys = got;
-    keys_at = NowSec();
-    return keys;
+    try {
+      Answer patched = Call("PATCH", endpoint, &body);
+      if (patched.status == 200 && patched.doc.type == JType::Object &&
+          Sprint(patched.doc.find("stream_id")) == stream_id) {
+        if (!patched.doc.find("delivery") && stream.find("delivery"))
+          patched.doc.set("delivery", *stream.find("delivery"));
+        return patched.doc;
+      }
+      Note("ssf: adding " + joined + " to stream " + stream_id + " answered " + std::to_string(patched.status) + ": " +
+           Clip(CompactOf(patched.doc), 300));
+    } catch (const std::exception &e) {
+      Note("ssf: adding " + joined + " to stream " + stream_id + " failed: " + e.what());
+    }
+    return stream;
   }
 
   J EnsureStream() {
@@ -572,7 +676,7 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
         const J *delivery = item->find("delivery");
         if (delivery && delivery->type == JType::Object && Sprint(delivery->find("method")) == kPoll &&
             !Sprint(item->find("stream_id")).empty())
-          return *item;
+          return WithRequestedEvents(*item, endpoint);
       }
     } else if (answer.status != 404) {
       throw OidcError("ssf", Fmt("listing the streams at %s answered %d: %s", endpoint.c_str(), answer.status,
@@ -663,6 +767,10 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
     if (!events || events->type != JType::Object || events->o.empty())
       throw OidcError("validation", "the SET carries no events");
     for (const auto &ev : events->o) {
+      if (relying_party && ev.first == kPoliciesChangedEvent) {
+        std::string event_body = ev.second.type == JType::Null ? std::string("{}") : Stringify(ev.second);
+        relying_party->OnPepPolicy(event_body);
+      }
       const J *body = &ev.second;
       const J *subject_src = nullptr;
       const J *sub_id = payload.find("sub_id");
@@ -690,7 +798,10 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
           event.ended = false;
         }
         if (event.ended) {
-          for (const auto &local_id : sessions) index.Remove(local_id);
+          for (const auto &local_id : sessions) {
+            auto gone = index.Take(local_id);
+            if (gone) Reconcile(*gone);
+          }
         }
       }
       std::vector<std::function<void(const SignalEvent &)>> handlers_now;
@@ -777,12 +888,11 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
   }
 
   void Loop() {
-    auto self = shared_from_this();
     while (true) {
       int interval = 0;
       {
         std::lock_guard<std::mutex> lock(mu);
-        if (!running) break;
+        if (!running || stop) break;
         interval = poll_ms;
       }
       int delay = interval;
@@ -795,47 +905,205 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
         delay = backoff;
       }
       std::unique_lock<std::mutex> lock(mu);
-      if (!running) break;
+      if (!running || stop) break;
       cv.wait_for(lock, std::chrono::milliseconds(delay), [&] { return stop || !running; });
       if (!running || stop) break;
     }
     std::lock_guard<std::mutex> lock(mu);
-    loop_exited = true;
     running = false;
     cv.notify_all();
   }
 
+  // One poll in flight. The caller that finds none runs it on its own thread
+  // (so its callbacks run there); a caller that finds one waits for it and
+  // takes its result. After Stop the background loop polls no more; a PollOnce
+  // the application calls itself still polls, on the application's thread.
   bool PollOnceBody() {
-    std::shared_ptr<Flight> flight;
-    {
-      std::unique_lock<std::mutex> lock(mu);
-      if (!inflight || inflight->finished) {
-        inflight = std::make_shared<Flight>();
-        auto self = shared_from_this();
-        auto current = inflight;
-        std::thread([self, current] {
-          bool result = false;
-          std::exception_ptr err;
-          try {
-            result = self->PollNow();
-          } catch (...) {
-            err = std::current_exception();
-          }
-          {
-            std::lock_guard<std::mutex> lk(self->mu);
-            current->result = result;
-            current->err = err;
-            current->finished = true;
-          }
-          self->cv.notify_all();
-        }).detach();
-      }
-      flight = inflight;
+    std::unique_lock<std::mutex> lock(mu);
+    if (tl_polling == this) throw OidcError("ssf", "PollOnce was called from inside a receiver callback");
+    if (inflight && !inflight->finished) {
+      auto flight = inflight;
       cv.wait(lock, [&] { return flight->finished; });
       if (flight->err) std::rethrow_exception(flight->err);
       return flight->result;
     }
+    auto flight = std::make_shared<Flight>();
+    inflight = flight;
+    active++;
+    lock.unlock();
+    bool result = false;
+    std::exception_ptr err;
+    const void *outer = tl_polling;
+    tl_polling = this;
+    try {
+      result = PollNow();
+    } catch (...) {
+      err = std::current_exception();
+    }
+    tl_polling = outer;
+    try {
+      NotePoll(err == nullptr);
+    } catch (...) {
+    }
+    lock.lock();
+    flight->result = result;
+    flight->err = err;
+    flight->finished = true;
+    active--;
+    cv.notify_all();
+    lock.unlock();
+    if (err) std::rethrow_exception(err);
+    return result;
   }
+
+  void NotePoll(bool ok) {
+    if (!relying_party) return;
+    if (!ok) {
+      relying_party->ReportPepStream("down");
+      return;
+    }
+    std::string state;
+    bool live = false;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      live = running;
+      state = pep_stream;
+    }
+    if (live && (state == "requested" || state == "excluded")) relying_party->ReportPepStream(state);
+  }
+
+  void RememberPep(const J &stream) {
+    // Whenever the PEP wants events, as oidc-caep-risc-rust (ssf.rs start):
+    // not only when its signals flag is on.
+    if (!relying_party || !relying_party->PepWantsEvents()) return;
+    const J *delivered = stream.find("events_delivered");
+    const J *requested = stream.find("events_requested");
+    const J *list = nullptr;
+    if (delivered && delivered->type == JType::Array) list = delivered;
+    else if (requested && requested->type == JType::Array) list = requested;
+    bool carried = true;
+    if (list) {
+      carried = false;
+      for (const J &item : list->a)
+        if (Sprint(&item) == kPoliciesChangedEvent) carried = true;
+    }
+    std::string state = carried ? "requested" : "excluded";
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      pep_stream = state;
+    }
+    relying_party->ReportPepStream(state);
+  }
+
+  J SubjectOfSession(const J &session) {
+    std::string issuer;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      if (have_config) issuer = Sprint(config.find("issuer"));
+    }
+    std::string person = Sprint(session.find("person"));
+    if (!person.empty()) {
+      if (issuer.empty()) return J();
+      J subject = J::obj();
+      subject.set("format", J::str("iss_sub"));
+      subject.set("iss", J::str(issuer));
+      subject.set("sub", J::str(person));
+      return subject;
+    }
+    std::string email = Sprint(session.find("email"));
+    if (email.empty()) return J();
+    J subject = J::obj();
+    subject.set("format", J::str("email"));
+    subject.set("email", J::str(ToLower(email)));
+    return subject;
+  }
+
+  bool SubjectEndpoint(const char *name, std::string &endpoint, std::string &stream_id) {
+    std::lock_guard<std::mutex> lock(mu);
+    if (!running || !have_config) return false;
+    endpoint = Sprint(config.find(name));
+    stream_id = Sprint(stream.find("stream_id"));
+    return !endpoint.empty() && !stream_id.empty();
+  }
+
+  bool SubjectCall(const std::string &endpoint, const J &body, const std::string &what) {
+    try {
+      Answer answer = Call("POST", endpoint, &body);
+      if (answer.status == 200 || answer.status == 201 || answer.status == 204) return true;
+      Note("ssf: " + what + " answered " + std::to_string(answer.status) + ": " + Clip(CompactOf(answer.doc), 300));
+    } catch (const std::exception &e) {
+      Note("ssf: " + what + " failed: " + e.what());
+    }
+    return false;
+  }
+
+  // Brings the transmitter's subject list in line with the index for this
+  // session's subject: Add Subject when a live session has it and it was not
+  // added, Remove Subject when none has it and it was. The decision and the call
+  // are made under the subject's own lock, reading the index then, so whatever
+  // order concurrent Track and Untrack calls run in, the last one leaves the
+  // transmitter matching the index. Subjects never wait for each other.
+  void Reconcile(const J &session) {
+    if (!add_subjects) return;
+    J subject = SubjectOfSession(session);
+    if (subject.type != JType::Object) return;
+    std::string key = Stringify(subject);
+    KeyedSlots<SubjectSlot>::Hold slot(subject_slots, key);
+    std::lock_guard<std::mutex> one(slot->mu);
+    bool wanted = false;
+    for (const J &other : index.Live()) {
+      J theirs = SubjectOfSession(other);
+      if (theirs.type == JType::Object && Stringify(theirs) == key) {
+        wanted = true;
+        break;
+      }
+    }
+    bool have = false;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      have = added.count(key) != 0;
+    }
+    if (wanted == have) return;
+    std::string endpoint;
+    std::string stream_id;
+    if (!SubjectEndpoint(wanted ? "add_subject_endpoint" : "remove_subject_endpoint", endpoint, stream_id)) return;
+    std::string format = Sprint(subject.find("format"));
+    J body = J::obj();
+    body.set("stream_id", J::str(stream_id));
+    body.set("subject", subject);
+    if (wanted) {
+      body.set("verified", J::boolean(true));
+      std::string what = "Add Subject (" + format + ") for a signed-in person on stream " + stream_id;
+      if (SubjectCall(endpoint, body, what)) {
+        std::lock_guard<std::mutex> lock(mu);
+        added.insert(key);
+      }
+      return;
+    }
+    // Forgotten whether or not the transmitter accepted the removal, as before:
+    // a later sign-in adds it again.
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      added.erase(key);
+    }
+    SubjectCall(endpoint, body, "Remove Subject (" + format + ") for a signed-out person on stream " + stream_id);
+  }
+
+  void ApplicationAdded(const std::string &application) {
+    if (!add_subjects || application.empty()) return;
+    std::string endpoint;
+    std::string stream_id;
+    if (!SubjectEndpoint("add_subject_endpoint", endpoint, stream_id)) return;
+    J subject = J::obj();
+    subject.set("format", J::str("opaque"));
+    subject.set("id", J::str(application));
+    J body = J::obj();
+    body.set("stream_id", J::str(stream_id));
+    body.set("subject", subject);
+    body.set("verified", J::boolean(true));
+    SubjectCall(endpoint, body, "Add Subject (opaque) for the application on stream " + stream_id);
+  }
+
 };
 
 SignalsReceiver::SignalsReceiver(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -855,6 +1123,18 @@ std::unique_ptr<SignalsReceiver> SignalsReceiver::New(
   impl->request_headers = std::move(opts.request_headers);
   impl->on_response = std::move(opts.on_response);
   impl->events_requested = opts.events_requested.empty() ? DefaultRequested() : opts.events_requested;
+  impl->relying_party = opts.relying_party;
+  impl->add_subjects = opts.add_subjects;
+  if (opts.relying_party) {
+    impl->add_subjects = opts.add_subjects && opts.relying_party->add_subjects();
+    if (opts.relying_party->PepWantsEvents()) {
+      const std::string event = kPoliciesChangedEvent;
+      bool have = false;
+      for (const auto &one : impl->events_requested)
+        if (one == event) have = true;
+      if (!have) impl->events_requested.push_back(event);
+    }
+  }
   impl->end_on = opts.end_on.empty() ? DefaultEnding() : opts.end_on;
   impl->description = opts.description;
   impl->tls_ca = opts.tls_ca;
@@ -883,17 +1163,45 @@ void SignalsReceiver::Start() {
   const J *delivery = stream.find("delivery");
   if (!delivery || delivery->type != JType::Object || Sprint(delivery->find("endpoint_url")).empty())
     throw OidcError("ssf", "the stream has no poll endpoint_url");
+  impl_->RememberPep(stream);
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
     impl_->stream = std::move(stream);
     impl_->have_stream = true;
     if (impl_->running) return;
+  }
+  // A loop that a Stop called from inside a callback could not join has
+  // finished (running was false); join it before the next one starts.
+  std::thread old;
+  {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    if (impl_->running) return;
+    if (impl_->loop_thread.joinable() && impl_->loop_thread.get_id() != std::this_thread::get_id())
+      old = std::move(impl_->loop_thread);
+  }
+  if (old.joinable()) old.join();
+  {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    if (impl_->running) return;
     impl_->running = true;
     impl_->stop = false;
-    impl_->loop_exited = false;
   }
+  if (impl_->relying_party && impl_->relying_party->PepWantsEvents())
+    impl_->ApplicationAdded(impl_->relying_party->PepApplication());
+  for (const J &session : impl_->index.Live()) impl_->Reconcile(session);
   auto self = impl_;
-  std::thread([self] { self->Loop(); }).detach();
+  std::thread stale;
+  {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    stale = std::move(impl_->loop_thread);
+    impl_->loop_thread = std::thread([self] { self->Loop(); });
+  }
+  if (stale.joinable()) {
+    // Start called from a callback on the old loop thread, after a Stop there:
+    // that thread is returning, and cannot join itself.
+    if (stale.get_id() == std::this_thread::get_id()) stale.detach();
+    else stale.join();
+  }
 }
 
 void SignalsReceiver::Stop() {
@@ -904,8 +1212,21 @@ void SignalsReceiver::Stop() {
     impl_->stop = true;
     impl_->cv.notify_all();
   }
-  std::unique_lock<std::mutex> lock(impl_->mu);
-  impl_->cv.wait_for(lock, std::chrono::seconds(20), [&] { return impl_->loop_exited; });
+  if (impl_->relying_party) impl_->relying_party->ReportPepStream("down");
+  // Every poll under way finishes (and its callbacks return) before Stop does,
+  // however long that takes, and the loop thread is joined, so no background
+  // callback runs after Stop. Called from inside a callback, Stop waits for
+  // every poll but its own and leaves the loop thread (which may be waiting for
+  // that very poll) to the next Start, Stop or the destructor to join.
+  std::thread loop;
+  {
+    std::unique_lock<std::mutex> lock(impl_->mu);
+    int own = tl_polling == impl_.get() ? 1 : 0;
+    impl_->cv.wait(lock, [&] { return impl_->active <= own; });
+    if (!own && impl_->loop_thread.joinable() && impl_->loop_thread.get_id() != std::this_thread::get_id())
+      loop = std::move(impl_->loop_thread);
+  }
+  if (loop.joinable()) loop.join();
 }
 
 bool SignalsReceiver::PollOnce() { return impl_->PollOnceBody(); }
@@ -915,12 +1236,18 @@ void SignalsReceiver::Track(const std::string &local_id, const std::string &pers
   J session = J::obj();
   session.set("local_id", J::str(local_id));
   session.set("person", J::str(person));
-  if (!email.empty()) session.set("email", J::str(email));
+  if (!email.empty()) session.set("email", J::str(ToLower(email)));
   if (!idp_session.empty()) session.set("idp_session", J::str(idp_session));
-  impl_->index.Add(std::move(session));
+  J stored = session;
+  auto previous = impl_->index.Add(std::move(session));
+  if (previous) impl_->Reconcile(*previous);
+  impl_->Reconcile(stored);
 }
 
-void SignalsReceiver::Untrack(const std::string &local_id) { impl_->index.Remove(local_id); }
+void SignalsReceiver::Untrack(const std::string &local_id) {
+  auto gone = impl_->index.Take(local_id);
+  if (gone) impl_->Reconcile(*gone);
+}
 
 void SignalsReceiver::Verify(const std::string &state) {
   std::string endpoint;
@@ -943,5 +1270,7 @@ std::string SignalsReceiver::stream_id() const {
   std::lock_guard<std::mutex> lock(impl_->mu);
   return Sprint(impl_->stream.find("stream_id"));
 }
+
+std::vector<std::string> SignalsReceiver::events_requested() const { return impl_->events_requested; }
 
 }  // namespace iya

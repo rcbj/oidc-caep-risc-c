@@ -19,8 +19,14 @@ find_package(iya_oidc REQUIRED)
 target_link_libraries(app PRIVATE iya::oidc)
 ```
 
-The package finds the library's own dependencies, and the target carries the include
-directory and C++17. The Docker test stage checks this: it installs the static and the shared
+The embedded iya-sts PEP is optional, as oidc-caep-risc-rust's `pep` feature is: the option
+`IYA_OIDC_PEP` (on by default) fetches [`iya-pep-c`](https://github.com/rcbj/iya-pep-c) at a pinned
+commit and links it; `-DIYA_OIDC_PEP=OFF` builds the library without it, and a configuration
+carrying a `pep` section is then refused at load (`pep is configured, and this build has no
+embedded PEP (build with -DIYA_OIDC_PEP=ON)`). See `docs/remote-pep.md`.
+
+The package finds the library's own dependencies (`iya_pep` only when it was built with the
+PEP), and the target carries the include directory and C++17. The Docker test stage checks this: it installs the static and the shared
 library and builds the C++ smoke test against each through `find_package` (`tests/package/`).
 
 A pull request merged into `main` releases the library after the test workflow succeeds on that commit: `release.yml` tags `v<VERSION>` and makes a GitHub Release, whose source archive is what a package recipe (such as a ConanCenter one) builds from. A direct push does not release. A tag that already exists stays. A pull request into `main` that changes the library must raise `VERSION`, which the CMake project, the package and the tag all read: `version-check.yml` fails it otherwise, so the bump lands on `develop` first. `release.yml` then tags the merge commit on `main`, and a change to tests, the demo, or the docs releases nothing.
@@ -37,7 +43,9 @@ conan create oidc-caep-risc-c --version=0.2.1 --build=missing
 ```
 
 `--version` may be left out, since the recipe reads `VERSION`; given, it must match.
-`-o "iya-oidc-caep-risc/*:shared=True"` builds the shared library; the recipe refuses Windows, which
+`-o "iya-oidc-caep-risc/*:shared=True"` builds the shared library and
+`-o "iya-oidc-caep-risc/*:pep=False"` builds it without the embedded PEP (`cpp_info.libs` then
+names `iya_oidc` alone; with the PEP, `iya_oidc` and `iya_pep`); the recipe refuses Windows, which
 the library does not support yet. A project then requires it like any other package:
 
 ```
@@ -105,6 +113,16 @@ iya_oidc_resource_request(rp, "GET", "https://api.example/items", token, NULL, N
 
 `Complete` keeps the tokens of a completed sign-in under a session identifier: the one passed to `iya_oidc_complete_session` (`Complete(query, txn, session_id)`), or one the library chooses (`iya_oidc_login_session_id`). `iya_oidc_session_access_token` (`SessionAccessToken`) returns the cached access token while it has more than 30 seconds left, and otherwise refreshes it (with a DPoP proof when DPoP is in use) and updates the entry. A failed refresh removes the entry and is refused. `iya_oidc_session_remove` (`RemoveSession`) clears an entry at sign-out; a receiver made with `iya_oidc_receiver_new_for_rp` also clears it when a CAEP event ends the session. The store is in memory; `iya_oidc_set_session_store` (`SetSessionStore`, an `iya::SessionStore`) replaces it with one shared by several processes.
 
+### Thread safety
+
+A web application serves many users from many request threads, and this library is built for that.
+
+- **Shared across request threads:** one `iya::RelyingParty` (`iya_oidc_rp`), one `iya::SignalsReceiver` (`iya_oidc_receiver`) and `iya::MemorySessionStore`. Every method may be called from any thread at once: the JWKS, the client-credentials token, the DPoP nonces, the session cache and the receiver's index are behind locks. Build them once, before the server starts taking requests.
+- **Not shared:** an `iya::Transaction` (`iya_oidc_txn`) and an `iya::Login` (`iya_oidc_login`) belong to one request. A transaction (its `state`, nonce and code verifier) is bound to the browser that started the sign-in: keep it in that browser's own cookie or session, never in a process-wide "current" variable, and pass it to `Complete` only for the callback that browser makes. A code and a state are accepted once, even when the same callback arrives on several threads at once.
+- **Refresh:** `SessionAccessToken` refreshes one session once, however many threads ask (other sessions refresh in parallel), and a `RemoveSession` (sign-out) while that refresh runs wins: the refresh throws and the session stays removed. Those guarantees hold inside one process. An application whose processes share a store (`SetSessionStore`) should make the store's refresh single-flight per session too (a lock or compare-and-set keyed by the session id), or two processes may spend a rotated refresh token twice. A store's methods may be called from several threads at once and must not call back into the relying party.
+- **Receiver callbacks** (`on_end`, `On` handlers, the C callbacks) run on the receiver's background poll thread, or on the thread that called `PollOnce`. They must not block for long, and must not take a lock that the application holds while it calls `Track`, `Untrack` or `Stop`: release the application's own lock first (`Untrack` may call the transmitter). `Stop` returns only after every poll under way has finished and its callbacks have returned, so no background callback runs after it; a `PollOnce` the application calls after `Stop` still polls, on its own thread. Concurrent `Track` and `Untrack` calls for the same person leave the transmitter's subject list matching who is still tracked.
+- **C strings:** every `char **` out-parameter and every `char *` a function returns is a copy the caller frees with `iya_oidc_string_free`. The `const char *` getters return pointers the library owns and never rewrites: `iya_oidc_txn_*` and `iya_oidc_login_*` live until that transaction or login is freed; `iya_oidc_dpop_jkt` is fixed when the relying party is made and lives until `iya_oidc_rp_free`; `iya_oidc_receiver_stream_id` stays valid until `iya_oidc_receiver_free` (a later call returns a different pointer if the stream changed). `iya_oidc_error_name`, `iya_oidc_default_scopes` and `iya_oidc_event_type` return constants. `iya_oidc_error` is the caller's own struct.
+
 ### ID tokens
 
 The accepted algorithms are `idTokenSigningAlgs` (default `["RS256"]`) narrowed to the ones the provider advertises; creation fails when none is left. `idTokenSignedResponseAlg` pins one algorithm, which the provider must advertise. `none` is never accepted, and a symmetric algorithm (`HS256`) only when it is named. The header must carry `typ` (`JWT` or `application/jwt`), and when the token response carries an access token the ID token must carry a matching `at_hash`; `requireIdTokenTypAndAtHash: false` checks them only when present. An `iat` more than `clockToleranceSec` in the future is refused. When `acr_values` is requested (`acrValues`, or `iya_oidc_authorize_with`), the ID token from the code exchange must carry an `acr` that is one of them; a refresh does not check it again.
@@ -139,6 +157,10 @@ The accepted algorithms are `idTokenSigningAlgs` (default `["RS256"]`) narrowed 
 | `allowInsecure` | Allows a non-loopback `http` provider in development. It does not relax the redirect-URI rule. |
 | `ssf.transmitter` | Transmitter base URL. A trailing slash is removed. Required only when `signals` is on and the object is present. |
 | `ssf.pollIntervalMs` | Poll pause in milliseconds. `3000` stays a poll interval. |
+| `ssf.addSubjects` | Omitted or `true` adds a signed-in person to the transmitter and removes them when their last session ends. `false` turns that off. Any other value is refused. Stored only when `signals` is on and `ssf.transmitter` is set. |
+| `pep` | Optional object. Off unless present. Builds the embedded PEP (`docs/remote-pep.md`). `name` and `assertionKey` are required. `mode` defaults to `local`. Unknown members are refused. Refused at load by a build without the PEP (`IYA_OIDC_PEP=OFF`). |
+
+The embedded PEP's C++ and C API (`docs/remote-pep.md`, *Decide*): `RelyingParty::Decide(login, PepAccess, userinfo)` and `DecideSession(session_id, PepAccess)` take action and resource properties and context and return a `PepDecision` with `obligations` and `advice`; in C, `iya_oidc_decide_access`, `iya_oidc_decide_session`, `iya_oidc_decision_free`, `iya_oidc_pep_status`, `iya_oidc_pep_built`, and `iya_oidc_receiver_options_init` / `iya_oidc_receiver_create` (TLS trust, `add_subjects`, `pep_of`).
 
 ## Tests
 
@@ -146,7 +168,11 @@ The accepted algorithms are `idTokenSigningAlgs` (default `["RS256"]`) narrowed 
 docker build --target test .
 ```
 
-The `test` stage builds the library and runs `ctest` in Debian bookworm. GitHub Actions uses that command. The demo image does not run the suite. The tests build an in-process stub provider and a stub transmitter. They do not need a live iya-sts. `tests/trust.c` serves HTTPS from a four-certificate chain shaped like iya-sts's and checks that the whole `tlsCa` chain file is the trust store (the leaf alone or another root is refused), that a forged leaf followed by the real CA certificates is refused, that the host name is verified (right chain, wrong name refused; a DNS name and `127.0.0.1` via an IP SAN accepted), and that `scripts/trust_chain.py` writes the whole chain from `GET /tls/server-certificate` and from the handshake.
+The `test` stage builds the library with the embedded PEP and runs `ctest` in Debian bookworm, then builds the same suite with ThreadSanitizer and runs it again (`tests/tsan.sh`; `tests/tsan.supp` suppresses nothing), then builds it with `-DIYA_OIDC_PEP=OFF` and runs the suite again (the PEP tests are replaced by `TestAPepSectionIsRefusedWithoutThePep`). GitHub Actions uses that command. The demo image does not run the suite. The tests build an in-process stub provider and a stub transmitter. They do not need a live iya-sts. `tests/trust.c` serves HTTPS from a four-certificate chain shaped like iya-sts's and checks that the whole `tlsCa` chain file is the trust store (the leaf alone or another root is refused), that a forged leaf followed by the real CA certificates is refused, that the host name is verified (right chain, wrong name refused; a DNS name and `127.0.0.1` via an IP SAN accepted), and that `scripts/trust_chain.py` writes the whole chain from `GET /tls/server-certificate` and from the handshake.
+
+The `concurrency_*` cases (`tests/concurrency_tests.cpp`) release their threads together and repeat for many rounds: twelve people signing in at once each keep their own session, claims and tokens, and one sign-out leaves the others signed in; a callback replayed on eight threads is accepted once; one refresh per session, different sessions in parallel; a sign-out during a refresh is not undone; one JWKS fetch for concurrent first sign-ins; the session store under concurrent put, get and remove; concurrent `Track` and `Untrack` of one person keep the stream's subjects right; a `session-revoked` ends only that person's sessions; `Stop` waits for a running callback; the C getters are stable across threads; and the demo, started as a process, serves eight browsers (cookie jars) at once, each seeing only its own session.
+
+A TSan binary cannot start where the kernel's mmap ASLR entropy is 32 bits (`vm.mmap_rnd_bits`, the default on current Ubuntu and Debian kernels), and `docker build` does not allow `setarch -R`. There `tests/tsan.sh` prints `TSan SKIPPED` and the build continues. CI sets `vm.mmap_rnd_bits=28` and passes `--build-arg TSAN=required`, so it never skips. To run it locally, build the `test` stage and run `docker run --rm --security-opt seccomp=unconfined <image> sh -c 'TSAN=required sh tests/tsan.sh /tmp/build-tsan'`.
 
 ## Live iya-sts test and the nightly suite
 
@@ -156,7 +182,7 @@ python3 scripts/live_iya_sts.py
 
 The script starts the latest `main` of iya-sts in a container (memory mode, no persistence, no clustering), registers the demo with it, signs in through the demo, emits CAEP `credential-change` and then `session-revoked`, and requires the demo's `GET /live-status` to show both, the second one with the local session ended. It prints JSON ending in `"ok": true`. `IYA_STS_URL` uses an iya-sts that is already running (and does not stop it), `IYA_STS_IMAGE` starts a fresh container from that image, and otherwise iya-sts `main` is cloned and built. `LIVE_STS_PORT` (default 18528) and `LIVE_DEMO_PORT` (default 18628) are the host ports; 3000, 8081 and 18481-18495 are refused. Always use a fresh iya-sts: a second run against an already-registered client is not supported. The library and the demo build and run only in containers; the script needs the host's `python3` (standard library) and Docker.
 
-`GET /live-status` answers `{"signedIn", "subject", "receiver", "events": [{"type", "jti"}]}` and never a token. When a `session-revoked` event matches no tracked session, the demo ends its one local session and untracks it.
+`GET /live-status` answers `{"signedIn", "subject", "receiver", "events": [{"type", "jti"}], "username", "sub", "acr", "pep"}` and never a token. `username` comes from UserInfo. `pep` is the PEP status when a `pep` section is configured, and `null` otherwise; it carries no key. When a `session-revoked` event names a provider session the receiver does not track, the demo ends the local sessions of the person (or email) the event names, and only those.
 
 `.github/workflows/nightly.yml` runs the unit suite and the live script every day at 07:50 UTC (`50 7 * * *`), and on demand. Push and pull-request CI stays in `tests.yml`.
 
@@ -186,13 +212,23 @@ The demo image build copies `demo/` after compiling, and `.dockerignore` admits 
 
 ## Demo
 
+The signed-in home page has three tabs: **Identity**, **CAEP & RISC events** (**Request verification event**), and **Policy enforcement** (four panes: Decisions, Cached policy, The PEP, and Control plane). [docs/remote-pep.md](docs/remote-pep.md) describes them.
+
 `PORT` defaults to 3000. A loopback redirect and post-logout URL follow `PORT`. Any other host is left as written. An explicit `PUBLIC_URL` or `--public-url` replaces the origin and keeps the path. The default `http://localhost:3000` is not an explicit public URL.
 
 ```sh
 docker compose up --build
 ```
 
-`GET /healthz` returns `ok`. `GET /` is the page. `GET /login` starts the code flow and redirects. `GET /callback` completes the code exchange. `POST /logout` signs the local session out. `GET /live-status` reports the sign-in and the accepted Shared Signals events as JSON, without tokens. The signals receiver runs when `signals` is not `false`.
+`GET /healthz` returns `ok`. `GET /` is the page. `GET /login` starts the code flow and redirects. `GET /callback` completes the code exchange. `POST /logout` signs the local session out. `GET /live-status` reports the sign-in (`signedIn`, `subject`, `username`, `sub`, `acr`), the accepted Shared Signals events, and `pep` as JSON, without tokens. The signals receiver runs when `signals` is not `false`.
+
+The top bar links `/`, `/attribute-protected`, and `/orders/42`. Those two pages are 401 while signed out. With a `pep` section, `GET /attribute-protected` is `read` on `attribute-protected` (`attr1` must be `abc123`) and `GET /orders/42` is `read` on `order` (the sign-in must carry an `acr`); anything else the PEP answers is 403. Without a `pep` section both are 403 and the PDP is not asked. A signed-in home says `Signed in as` the UserInfo `username`, then `preferred_username`, then `sub`. See `docs/remote-pep.md`.
+
+```sh
+python scripts/configure_iya_sts.py --config demo/oidc.json --pep
+```
+
+A bare `--pep` is `local`. `--pep central` asks iya-sts for every decision. The script writes `demo/generated/pep-key.pem` (mode 0600, never printed) and a `pep` section. It does not print the key.
 
 `docker-compose.yml` sets `network_mode: host` and does not publish a host port. The image sets `ENV PORT=3000`. The health check calls `http://127.0.0.1:${PORT}/healthz`. The running container's `PORT` wins over the shell's when the registrar runs.
 
@@ -203,5 +239,7 @@ python scripts/configure_iya_sts.py --config demo/oidc.json
 ```
 
 It also writes the trust chain to `demo/generated/idp-ca.pem`; rebuild the demo image afterwards (`docker compose build`).
+
+The demo serves requests concurrently, one thread per connection and at most 64 at once, and drops a connection that sends or reads nothing for 15 seconds. Each browser's sign-in transaction is in its own sealed cookie and each session is keyed by its own cookie (a new sign-in in a browser that is already signed in ends the old session); every signed-in user sees every Shared Signals event in `/live-status`, but an event ends only the sessions of the person it is about.
 
 Open `http://127.0.0.1:$PORT` after the provider is up. Do not bind port 3000 while another demo is already using it.

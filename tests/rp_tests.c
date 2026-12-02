@@ -455,19 +455,19 @@ int TestReadsConfigurationFileNames(void) {
            "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"%s\","
            "\"clientSecret\":\"env:OIDC_TEST_SECRET\",\"redirectUri\":\"http://localhost:3000/callback\","
            "\"scopes\":[\"openid\",\"profile\",\"email\",\"offline_access\",\"ssf.read\",\"ssf.manage\"]}",
-           "oidc-caep-risc-demo");
+           "oidc-caep-risc-c-demo");
   iya_oidc_error err;
   memset(&err, 0, sizeof err);
   char *env = NULL;
   if (iya_oidc_resolve_config(raw, dir, &env, &err) != IYA_OIDC_OK) return failed(err.message);
-  if (!text_is(env, "clientId", "oidc-caep-risc-demo") || !text_is(env, "clientSecret", "from-env") ||
+  if (!text_is(env, "clientId", "oidc-caep-risc-c-demo") || !text_is(env, "clientSecret", "from-env") ||
       !text_is(env, "issuer", "https://localhost:8081") ||
       !text_is(env, "scopes", "openid profile email offline_access ssf.read ssf.manage") ||
       !text_is(env, "tokenEndpointAuthMethod", "client_secret_basic"))
     return failed(env);
   iya_oidc_string_free(env);
   snprintf(raw, sizeof raw,
-           "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-demo\","
+           "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-c-demo\","
            "\"clientSecret\":\"file:secret\",\"redirectUri\":\"http://localhost:3000/callback\","
            "\"scopes\":[\"openid\",\"profile\",\"email\",\"offline_access\",\"ssf.read\",\"ssf.manage\"]}");
   memset(&err, 0, sizeof err);
@@ -480,21 +480,21 @@ int TestReadsConfigurationFileNames(void) {
   snprintf(ca_path, sizeof ca_path, "%s/ca.pem", dir);
   if (write_file(ca_path, chain) != 0) return failed("ca");
   snprintf(raw, sizeof raw,
-           "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-demo\","
+           "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-c-demo\","
            "\"clientSecret\":\"env:OIDC_TEST_SECRET\",\"redirectUri\":\"http://localhost:3000/callback\",\"tlsCa\":\"ca.pem\"}");
   memset(&err, 0, sizeof err);
   if (iya_oidc_resolve_config(raw, dir, &got, &err) != IYA_OIDC_OK || !text_is(got, "tlsCa", chain))
     return failed(err.message[0] ? err.message : got);
   iya_oidc_string_free(got);
   snprintf(raw, sizeof raw,
-           "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-demo\","
+           "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-c-demo\","
            "\"clientSecret\":\"env:OIDC_TEST_SECRET\",\"redirectUri\":\"http://localhost:3000/callback\",\"tlsCa\":\"file:ca.pem\"}");
   memset(&err, 0, sizeof err);
   if (iya_oidc_resolve_config(raw, dir, &got, &err) != IYA_OIDC_OK || !text_is(got, "tlsCa", chain))
     return failed(err.message[0] ? err.message : "file ca");
   iya_oidc_string_free(got);
   snprintf(raw, sizeof raw,
-           "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-demo\","
+           "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-c-demo\","
            "\"clientSecret\":\"env:OIDC_TEST_SECRET\",\"redirectUri\":\"http://localhost:3000/callback\","
            "\"tlsCa\":\"-----BEGIN CERTIFICATE-----\\nchain\\n-----END CERTIFICATE-----\\n\"}");
   memset(&err, 0, sizeof err);
@@ -503,7 +503,7 @@ int TestReadsConfigurationFileNames(void) {
   iya_oidc_string_free(got);
   setenv("OIDC_TEST_CA", chain, 1);
   snprintf(raw, sizeof raw,
-           "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-demo\","
+           "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-c-demo\","
            "\"clientSecret\":\"env:OIDC_TEST_SECRET\",\"redirectUri\":\"http://localhost:3000/callback\",\"tlsCa\":\"env:OIDC_TEST_CA\"}");
   memset(&err, 0, sizeof err);
   if (iya_oidc_resolve_config(raw, dir, &got, &err) != IYA_OIDC_OK || !text_is(got, "tlsCa", chain))
@@ -515,21 +515,21 @@ int TestReadsConfigurationFileNames(void) {
     return failed(err.message[0] ? err.message : got);
   iya_oidc_string_free(got);
   snprintf(raw, sizeof raw,
-           "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-demo\","
+           "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-c-demo\","
            "\"clientSecret\":\"env:OIDC_TEST_SECRET\",\"redirectUri\":\"http://localhost:3000/callback\",\"tlsCa\":\"missing.pem\"}");
   memset(&err, 0, sizeof err);
   if (iya_oidc_resolve_config(raw, dir, &got, &err) != IYA_OIDC_OK || !kind_is(got, "tlsCa", 0))
     return failed(err.message[0] ? err.message : "missing ca");
   iya_oidc_string_free(got);
   snprintf(raw, sizeof raw,
-           "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-demo\","
+           "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-c-demo\","
            "\"clientSecret\":\"env:OIDC_TEST_SECRET\",\"redirectUri\":\"http://localhost:3000/callback\","
            "\"tokenEndpointAuthMethod\":\"none\"}");
   memset(&err, 0, sizeof err);
   if (iya_oidc_resolve_config(raw, dir, &got, &err) == IYA_OIDC_OK || !contains(err.message, "public client"))
     return failed(err.message);
   snprintf(raw, sizeof raw,
-           "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-demo\","
+           "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-c-demo\","
            "\"clientSecret\":\"env:OIDC_TEST_SECRET\",\"redirectUri\":\"http://localhost:3000/callback\","
            "\"scopes\":\"profile email\"}");
   memset(&err, 0, sizeof err);
@@ -542,7 +542,7 @@ int TestSignalsFlag(void) {
   char dir[] = "/tmp/oidc-s-XXXXXX";
   if (!mkdtemp(dir)) return failed("mkdtemp");
   const char *file =
-      "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-demo\","
+      "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-c-demo\","
       "\"clientSecret\":\"secret\",\"redirectUri\":\"http://localhost:3000/callback\","
       "\"ssf\":{\"transmitter\":\"https://localhost:8081/\",\"pollIntervalMs\":3000}}";
   iya_oidc_error err;
@@ -554,7 +554,7 @@ int TestSignalsFlag(void) {
     return failed(omitted);
   iya_oidc_string_free(omitted);
   const char *explicit_src =
-      "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-demo\","
+      "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-c-demo\","
       "\"clientSecret\":\"secret\",\"redirectUri\":\"http://localhost:3000/callback\",\"signals\":true,"
       "\"scopes\":\"openid profile email offline_access ssf.read ssf.manage\","
       "\"ssf\":{\"transmitter\":\"https://localhost:8081/\",\"pollIntervalMs\":3000}}";
@@ -566,7 +566,7 @@ int TestSignalsFlag(void) {
     return failed(explicit);
   iya_oidc_string_free(explicit);
   const char *listed_src =
-      "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-demo\","
+      "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-c-demo\","
       "\"clientSecret\":\"secret\",\"redirectUri\":\"http://localhost:3000/callback\",\"signals\":false,"
       "\"scopes\":\"openid profile email offline_access ssf.read ssf.manage\","
       "\"ssf\":{\"transmitter\":\"not-a-url\"}}";
@@ -579,7 +579,7 @@ int TestSignalsFlag(void) {
   if (contains(listed, "ssf.read") || contains(listed, "ssf.manage")) return failed(listed);
   iya_oidc_string_free(listed);
   const char *defaults_src =
-      "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-demo\","
+      "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-c-demo\","
       "\"clientSecret\":\"secret\",\"redirectUri\":\"http://localhost:3000/callback\",\"signals\":false,"
       "\"ssf\":{\"transmitter\":\"https://localhost:8081/\",\"pollIntervalMs\":3000}}";
   char *defaults = NULL;
@@ -590,7 +590,7 @@ int TestSignalsFlag(void) {
     return failed(defaults);
   iya_oidc_string_free(defaults);
   const char *dropped =
-      "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-demo\","
+      "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-c-demo\","
       "\"clientSecret\":\"secret\",\"redirectUri\":\"http://localhost:3000/callback\",\"signals\":false,"
       "\"scopes\":\"ssf.read ssf.manage\",\"ssf\":{\"transmitter\":\"https://localhost:8081/\",\"pollIntervalMs\":3000}}";
   char *unused = NULL;
@@ -598,7 +598,7 @@ int TestSignalsFlag(void) {
   if (iya_oidc_resolve_config(dropped, dir, &unused, &err) == IYA_OIDC_OK || !contains(err.message, "openid"))
     return failed(err.message);
   const char *bad =
-      "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-demo\","
+      "{\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-c-demo\","
       "\"clientSecret\":\"secret\",\"redirectUri\":\"http://localhost:3000/callback\",\"signals\":\"no\","
       "\"ssf\":{\"transmitter\":\"https://localhost:8081/\",\"pollIntervalMs\":3000}}";
   memset(&err, 0, sizeof err);
@@ -771,7 +771,7 @@ int TestOidcErrorIsExported(void) {
   memset(&err, 0, sizeof err);
   const char *bad =
       "{\"signals\":\"no\",\"metadataUrl\":\"https://localhost:8081/.well-known/openid-configuration\","
-      "\"client_id\":\"oidc-caep-risc-demo\",\"clientSecret\":\"secret\",\"redirectUri\":\"http://localhost:3000/callback\"}";
+      "\"client_id\":\"oidc-caep-risc-c-demo\",\"clientSecret\":\"secret\",\"redirectUri\":\"http://localhost:3000/callback\"}";
   char *unused = NULL;
   int rc = iya_oidc_resolve_config(bad, "/tmp", &unused, &err);
   if (rc != IYA_OIDC_ERR_CONFIG) return failed("code");

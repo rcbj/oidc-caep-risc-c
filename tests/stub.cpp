@@ -18,6 +18,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
@@ -25,8 +26,10 @@
 #include <cstring>
 #include <ctime>
 #include <functional>
+#include <chrono>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -40,7 +43,7 @@
 
 namespace {
 
-const char *kClient = "oidc-caep-risc-demo";
+const char *kClient = "oidc-caep-risc-c-demo";
 const char *kSecret = "test-secret";
 const char *kScopes = "openid profile email offline_access ssf.read ssf.manage";
 
@@ -198,7 +201,8 @@ void RespondJSON(int fd, int status, const iya::J &doc) { Respond(fd, status, iy
 struct HttpServer {
   int fd = -1;
   std::thread thread;
-  bool stop = false;
+  // Read by the server thread while Close sets it.
+  std::atomic<bool> stop{false};
   std::string url;
   std::function<void(int, const Req &)> on;
 
@@ -238,14 +242,15 @@ struct HttpServer {
     });
   }
 
+  // The thread notices stop within one poll timeout; the socket is closed only
+  // after it has gone, so it never reads fd while this writes it.
   void Close() {
     stop = true;
+    if (thread.joinable()) thread.join();
     if (fd >= 0) {
-      ::shutdown(fd, SHUT_RDWR);
       ::close(fd);
       fd = -1;
     }
-    if (thread.joinable()) thread.join();
   }
 };
 
@@ -526,6 +531,9 @@ struct Provider {
   std::string force_type;
   long long iat_offset = 0;
   int expires_in = 300;
+  // Each authorization signs in a new person (user-d1, user-d2, ...).
+  bool distinct_users = false;
+  int next_user = 0;
   iya::J algs_override;
   std::map<std::string, std::string> notes;
   std::map<std::string, std::string> bound;
@@ -724,6 +732,7 @@ struct Provider {
       return;
     }
     if (req.path == "/jwks") {
+      Count("jwks.fetched");
       iya::J doc = iya::J::obj();
       iya::J keys = iya::J::arr();
       keys.a.push_back(jwk);
@@ -818,6 +827,18 @@ struct Provider {
       row.sub = "user-1";
       row.email = "user-1@example.com";
       row.sid = "sid-1";
+      // A login_hint names the person who signs in (the concurrency tests sign
+      // several people in at once); without one it is user-1.
+      std::string who = values["login_hint"];
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        if (who.empty() && distinct_users) who = "user-d" + std::to_string(++next_user);
+      }
+      if (!who.empty()) {
+        row.sub = who;
+        row.email = who + "@example.com";
+        row.sid = "sid-" + who;
+      }
       row.nonce = values["nonce"];
       row.redirect = values["redirect_uri"];
       row.challenge = values["code_challenge"];
@@ -962,6 +983,12 @@ struct Transmitter {
   int proofs = 0;
   int challenges = 0;
   std::string proof_why;
+  int polls = 0;
+  // Add and Remove Subject, off unless a test turns them on.
+  bool subjects_on = false;
+  int subject_delay_ms = 0;
+  std::set<std::string> subjects;
+  int subject_calls = 0;
 
   std::string PollBody() {
     iya::J sets = iya::J::obj();
@@ -1025,6 +1052,15 @@ struct Transmitter {
       doc.set("jwks_uri", iya::J::str(server.url + "/jwks"));
       doc.set("configuration_endpoint", iya::J::str(server.url + "/ssf/stream"));
       doc.set("verification_endpoint", iya::J::str(server.url + "/ssf/verify"));
+      bool with_subjects = false;
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        with_subjects = subjects_on;
+      }
+      if (with_subjects) {
+        doc.set("add_subject_endpoint", iya::J::str(server.url + "/ssf/subjects:add"));
+        doc.set("remove_subject_endpoint", iya::J::str(server.url + "/ssf/subjects:remove"));
+      }
       iya::J methods = iya::J::arr();
       methods.a.push_back(iya::J::str("urn:ietf:rfc:8936"));
       doc.set("delivery_methods_supported", methods);
@@ -1069,6 +1105,31 @@ struct Transmitter {
       RespondJSON(fd, 201, stream);
       return;
     }
+    if (req.path == "/ssf/subjects:add" || req.path == "/ssf/subjects:remove") {
+      iya::J doc = iya::Parse(req.body.empty() ? "{}" : req.body);
+      const iya::J *subject = doc.find("subject");
+      std::string name;
+      if (subject && subject->type == iya::JType::Object) {
+        name = iya::Sprint(subject->find("sub"));
+        if (name.empty()) name = iya::Sprint(subject->find("email"));
+        if (name.empty()) name = iya::Sprint(subject->find("id"));
+      }
+      int delay = 0;
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        delay = subject_delay_ms;
+      }
+      // A slow transmitter widens the window between a decision and its call.
+      if (delay > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        subject_calls++;
+        if (req.path == "/ssf/subjects:add") subjects.insert(name);
+        else subjects.erase(name);
+      }
+      Respond(fd, 204, "", "", "");
+      return;
+    }
     if (req.path == "/ssf/verify") {
       iya::J doc = iya::Parse(req.body.empty() ? "{}" : req.body);
       std::string state = iya::Sprint(doc.find("state"));
@@ -1084,6 +1145,7 @@ struct Transmitter {
       iya::J doc = iya::Parse(req.body.empty() ? "{}" : req.body);
       {
         std::lock_guard<std::mutex> lock(mu);
+        polls++;
         if (const iya::J *ack = doc.find("ack"); ack && ack->type == iya::JType::Array) {
           for (const iya::J &item : ack->a) {
             acked.push_back(iya::Sprint(item));
@@ -1195,6 +1257,12 @@ char *iya_test_provider_config_jwt(iya_test_provider *provider) {
   doc.erase("clientSecret");
   doc.set("privateKeyPem", iya::J::str(p->client_pem));
   return DupC(iya::Stringify(doc));
+}
+
+void iya_test_provider_set_distinct_users(iya_test_provider *provider, int on) {
+  auto *p = reinterpret_cast<Provider *>(provider);
+  std::lock_guard<std::mutex> lock(p->mu);
+  p->distinct_users = on != 0;
 }
 
 void iya_test_provider_set_par(iya_test_provider *provider, int on) {
@@ -1333,6 +1401,31 @@ void iya_test_tx_free(iya_test_tx *tx) {
 }
 
 const char *iya_test_tx_url(iya_test_tx *tx) { return reinterpret_cast<Transmitter *>(tx)->server.url.c_str(); }
+
+void iya_test_tx_set_subjects(iya_test_tx *tx, int on, int delay_ms) {
+  auto *t = reinterpret_cast<Transmitter *>(tx);
+  std::lock_guard<std::mutex> lock(t->mu);
+  t->subjects_on = on != 0;
+  t->subject_delay_ms = delay_ms;
+}
+
+int iya_test_tx_has_subject(iya_test_tx *tx, const char *name) {
+  auto *t = reinterpret_cast<Transmitter *>(tx);
+  std::lock_guard<std::mutex> lock(t->mu);
+  return t->subjects.count(name ? name : "") ? 1 : 0;
+}
+
+int iya_test_tx_subject_calls(iya_test_tx *tx) {
+  auto *t = reinterpret_cast<Transmitter *>(tx);
+  std::lock_guard<std::mutex> lock(t->mu);
+  return t->subject_calls;
+}
+
+int iya_test_tx_polls(iya_test_tx *tx) {
+  auto *t = reinterpret_cast<Transmitter *>(tx);
+  std::lock_guard<std::mutex> lock(t->mu);
+  return t->polls;
+}
 
 int iya_test_tx_created(iya_test_tx *tx) {
   auto *t = reinterpret_cast<Transmitter *>(tx);

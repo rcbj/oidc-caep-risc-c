@@ -151,6 +151,48 @@ struct ResourceResponse {
   std::string header(const std::string &name) const;
 };
 
+// True when this build has the embedded PEP (the CMake option IYA_OIDC_PEP,
+// on by default). Without it a configuration carrying a pep section is
+// refused at load (OidcError "config").
+bool HasEmbeddedPep();
+
+// An obligation or an advice the PEP hands back with a Permit: the
+// Obligations Profile type (step-up, notification, ...) or custom, and its
+// properties as a JSON object.
+struct PepObligation {
+  std::string id;
+  std::string type;
+  std::string properties_json = "{}";
+};
+
+// What the signed-in person wants to do, to what. The *_json members are
+// JSON objects ("" is {}): AuthZEN action and resource properties, and
+// further context. The PEP's own context members (application,
+// supported_obligations) are overwritten.
+struct PepAccess {
+  std::string action;
+  std::string resource_type;
+  std::string resource_id;
+  std::string action_properties_json;
+  std::string resource_properties_json;
+  std::string context_json;
+};
+
+// The answer of the embedded PEP. http_status is 200 only for a Permit.
+// kind is permit, deny, or unavailable. A missing pep section is Unavailable
+// ("no pep section is configured") and does not throw. No signed-in subject
+// is Deny ("no signed-in session") and the PDP is not asked. A Permit's
+// obligations must be discharged before the access is given; its advice may
+// be ignored.
+struct PepDecision {
+  std::string kind;
+  std::string why;
+  int http_status = 403;
+  bool permit = false;
+  std::vector<PepObligation> obligations;
+  std::vector<PepObligation> advice;
+};
+
 class RelyingParty {
  public:
   ~RelyingParty();
@@ -166,12 +208,30 @@ class RelyingParty {
                  const std::string &session_id);
   Login Refresh(const std::string &refresh_token, const std::string &scope, const Login *previous);
   Access ClientCredentials(const std::string &scope);
+  // The UserInfo document as a JSON object. UserInfoSubject returns its sub.
+  std::string UserInfo(const std::string &access_token, const std::string &expected_sub);
   std::string UserInfoSubject(const std::string &access_token, const std::string &expected_sub);
   std::string EndSessionURL(const EndSessionOptions &opts);
+  // action, resource type, resource id. userinfo_json is a UserInfo object
+  // laid over the ID token claims. The subject id is the username claim
+  // (from the ID token only), else preferred_username, else sub.
+  PepDecision Decide(const Login &login, const std::string &action, const std::string &resource_type,
+                     const std::string &resource_id, const std::string &userinfo_json = {});
+  // Decide with action and resource properties and context. A *_json member
+  // that is not a JSON object is OidcError("config").
+  PepDecision Decide(const Login &login, const PepAccess &access, const std::string &userinfo_json = {});
+  // Decide for the sign-in kept under session_id in the session token cache.
+  // A session that ended (signed out, expired, removed by a CAEP
+  // session-revoked) is Deny ("no signed-in session") and the PEP is not asked.
+  PepDecision DecideSession(const std::string &session_id, const PepAccess &access,
+                            const std::string &userinfo_json = {});
 
   // A valid access token for a session: the cached one while it has more than
   // 30 seconds left, otherwise one from the refresh token (the cache is updated).
-  // A failed refresh removes the entry and throws.
+  // A failed refresh removes the entry and throws. One refresh per session is
+  // in flight in this process (other sessions refresh in parallel); a
+  // RemoveSession while it runs wins, and the refresh throws instead of putting
+  // the session back. Store methods must not call back into this object.
   Access SessionAccessToken(const std::string &session_id);
   void RemoveSession(const std::string &session_id);
   void SetSessionStore(std::shared_ptr<SessionStore> store);
@@ -197,6 +257,22 @@ class RelyingParty {
   std::string tls_ca() const;
   std::string ssf_transmitter() const;
   int poll_interval_ms() const;
+  bool has_pep() const;
+  // Status safe to put on a health page. No assertion key and no PEM.
+  std::string PepStatusJSON() const;
+  // ssf.addSubjects false turns Add Subject and Remove Subject off. Default on.
+  bool add_subjects() const;
+  // local, or central with a Permit cache: the receiver asks for policy events.
+  bool PepWantsEvents() const;
+  // The section's signals flag (inherited from the library when omitted).
+  bool PepUsesSignals() const;
+  std::string PepApplication() const;
+  // "requested", "excluded", "down", or "none". No change unless the PEP
+  // wants events (local, or central with a Permit cache), whatever its
+  // signals flag says; the PEP polls while the stream is down or none.
+  void ReportPepStream(const std::string &state);
+  // The inner event object. A failure is logged and does not throw.
+  void OnPepPolicy(const std::string &event_json);
 
  private:
   struct Impl;
@@ -229,6 +305,13 @@ class SignalsReceiver {
     std::string tls_ca;
     std::vector<std::string> events_requested;
     std::vector<std::string> end_on;
+    // When set, and the relying party has a PEP that wants events, the
+    // receiver also asks for pep-policies-changed and adds subjects.
+    // The relying party must outlive the receiver.
+    RelyingParty *relying_party = nullptr;
+    // Add Subject and Remove Subject (SSF 1.0 8.1.3.2, 8.1.3.3). Default on;
+    // a relying party whose ssf.addSubjects is false turns it off too.
+    bool add_subjects = true;
   };
 
   ~SignalsReceiver();
@@ -239,13 +322,21 @@ class SignalsReceiver {
 
   void On(const std::string &event_type, std::function<void(const SignalEvent &)> handler);
   void Start();
+  // Returns only after every poll under way (the background one and any
+  // PollOnce) has finished and its callbacks have returned: no callback runs
+  // after Stop. Called from inside a callback it waits for every poll but its
+  // own. After Stop, callbacks run only inside a PollOnce the application
+  // calls itself, on its thread (polling by hand after Stop is supported).
   void Stop();
+  // One poll in flight: a caller that finds one running waits for it and takes
+  // its result. Must not be called from inside a callback of this receiver.
   bool PollOnce();
   void Track(const std::string &local_id, const std::string &person, const std::string &email,
              const std::string &idp_session);
   void Untrack(const std::string &local_id);
   void Verify(const std::string &state);
   std::string stream_id() const;
+  std::vector<std::string> events_requested() const;
 
  private:
   struct Impl;

@@ -25,6 +25,7 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
+#include <stdatomic.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -150,7 +151,7 @@ typedef struct TlsServer {
   int port;
   int publish;  // answer GET /tls/server-certificate
   const char *chain_pem;
-  volatile int stop;
+  atomic_int stop;  // read by the server thread while tls_close sets it
   pthread_t thread;
 } TlsServer;
 
@@ -225,7 +226,7 @@ static void serve_one(TlsServer *s, int fd) {
 
 static void *serve_loop(void *arg) {
   TlsServer *s = arg;
-  while (!s->stop) {
+  while (!atomic_load(&s->stop)) {
     struct pollfd pfd = {s->fd, POLLIN, 0};
     if (poll(&pfd, 1, 100) <= 0) continue;
     int fd = accept(s->fd, NULL, NULL);
@@ -239,6 +240,7 @@ static void *serve_loop(void *arg) {
 static TlsServer *tls_serve_as(X509 *leaf, EVP_PKEY *leaf_key, X509 **extra, int extra_count, const char *published,
                                int publish) {
   TlsServer *s = calloc(1, sizeof *s);
+  atomic_init(&s->stop, 0);
   s->ctx = SSL_CTX_new(TLS_server_method());
   if (SSL_CTX_use_certificate(s->ctx, leaf) != 1 || SSL_CTX_use_PrivateKey(s->ctx, leaf_key) != 1) return NULL;
   for (int i = 0; i < extra_count; i++) SSL_CTX_add1_chain_cert(s->ctx, extra[i]);
@@ -266,7 +268,7 @@ static TlsServer *tls_serve(Chain *c, int publish) {
 }
 
 static void tls_close(TlsServer *s) {
-  s->stop = 1;
+  atomic_store(&s->stop, 1);
   pthread_join(s->thread, NULL);
   close(s->fd);
   SSL_CTX_free(s->ctx);
@@ -302,7 +304,7 @@ static int rp_over_tls(const char *host, int port, const char *ca_path, iya_oidc
   char *config = tprintf("%s/oidc.json", dir);
   char *secret = tprintf("%s/client-secret", dir);
   char *json = tprintf(
-      "{\"metadataUrl\":\"https://%s:%d/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-demo\","
+      "{\"metadataUrl\":\"https://%s:%d/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-c-demo\","
       "\"clientSecret\":\"file:client-secret\",\"redirectUri\":\"http://localhost:3000/callback\",\"tlsCa\":\"%s\"}",
       host, port, ca_path);
   write_text(secret, "s3cret\n");
@@ -448,7 +450,7 @@ static int test_configure_writes_the_whole_chain(void) {
   if (!mkdtemp(dir)) return fail("mkdtemp");
   char *config = tprintf("%s/oidc.json", dir);
   char *json = tprintf(
-      "{\"metadataUrl\":\"https://127.0.0.1:%d/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-demo\","
+      "{\"metadataUrl\":\"https://127.0.0.1:%d/.well-known/openid-configuration\",\"client_id\":\"oidc-caep-risc-c-demo\","
       "\"clientSecret\":\"file:generated/client-secret\",\"redirectUri\":\"http://localhost:3000/callback\","
       "\"scopes\":\"openid\",\"tlsCa\":\"generated/idp-ca.pem\"}\n",
       published->port);
@@ -503,6 +505,69 @@ static int test_configure_writes_the_whole_chain(void) {
   return rc;
 }
 
+// The configure script against oidc-caep-risc-rust's: no add of oauthClientId,
+// attr1 in the plan and set for the test user without --pep, and a re-run
+// that sets a single-valued attribute `add` refuses.
+static int test_configure_plan_and_rerun(void) {
+  char dir[] = "/tmp/oidcplandirXXXXXX";
+  if (!mkdtemp(dir)) return fail("mkdtemp");
+  char *config = tprintf("%s/oidc.json", dir);
+  char *secret = tprintf("%s/client-secret", dir);
+  write_text(config,
+             "{\"metadataUrl\":\"https://127.0.0.1:1/.well-known/openid-configuration\",\"client_id\":\"plan-demo\","
+             "\"clientSecret\":\"file:client-secret\",\"redirectUri\":\"http://localhost:3000/callback\","
+             "\"scopes\":\"openid\"}\n");
+  write_text(secret, "kept-secret\n");
+  char *args[] = {"scripts", config, NULL};
+  int ok = run_python(
+      "import importlib.util, sys, os, json\n"
+      "sys.path.insert(0, sys.argv[1])\n"
+      "spec = importlib.util.spec_from_file_location('configure_iya_sts', os.path.join(sys.argv[1], 'configure_iya_sts.py'))\n"
+      "mod = importlib.util.module_from_spec(spec)\n"
+      "spec.loader.exec_module(mod)\n"
+      "config = sys.argv[2]\n"
+      "files = mod.files_of(config, 'http://localhost:3000')\n"
+      "plan = mod.plan_for(files, 'http://127.0.0.1:1', 'plan-user')\n"
+      "adds = [c['body'].get('attribute') for c in plan if c['path'].endswith('/applications/add')]\n"
+      "assert 'oauthClientId' not in adds, adds\n"
+      "assert 'oauthIdTokenSignedResponseAlg' in adds, adds\n"
+      "attr = [c for c in plan if c['when'] == 'attribute']\n"
+      "assert [c['path'].rsplit('/', 2)[-2:] for c in attr] == [['policies', 'define-person-attribute'], ['users', 'set-attribute']], attr\n"
+      "assert attr[1]['body'] == {'user': 'plan-user', 'attribute': 'attr1', 'value': 'abc123'}, attr\n"
+      "assert not [c for c in mod.plan_for(files, 'http://127.0.0.1:1', '') if c['when'] == 'attribute']\n"
+      "seen = []\n"
+      "def call(url, ca, method='GET', headers=None, body=None):\n"
+      "    path = url.split('/admin-api', 1)[-1]\n"
+      "    sent = json.loads(body) if body else None\n"
+      "    seen.append((path, sent))\n"
+      "    if path == '/applications/create':\n"
+      "        return {'status': 200, 'body': {'ok': False, 'errors': ['plan-demo is already in this registry']}}\n"
+      "    if path == '/applications/add' and sent['attribute'] == 'oauthIdTokenSignedResponseAlg':\n"
+      "        return {'status': 200, 'body': {'ok': False, 'errors': ['add is not one of the operations this attribute takes']}}\n"
+      "    if path.startswith('/users?'):\n"
+      "        return {'status': 200, 'body': {'known': True}}\n"
+      "    return {'status': 200, 'body': {'ok': True}}\n"
+      "mod._json_call = call\n"
+      "mod._mint_admin_token = lambda *a, **k: 'token'\n"
+      "mod.container_port = lambda *a, **k: None\n"
+      "os.environ['ADMIN_API_CLIENT_SECRET'] = 'x'\n"
+      "os.environ.pop('OIDC_DEMO_USER_PASSWORD', None)\n"
+      "mod.main(['--config', config, '--test-user', 'plan-user'])\n"
+      "paths = [p for p, _ in seen]\n"
+      "sets = [b for p, b in seen if p == '/applications/set']\n"
+      "assert sets == [{'application': 'plan-demo', 'attribute': 'oauthIdTokenSignedResponseAlg', 'value': 'RS256'}], sets\n"
+      "assert not [b for p, b in seen if p == '/applications/add' and b['attribute'] == 'oauthClientId']\n"
+      "assert ('/users/set-attribute', {'user': 'plan-user', 'attribute': 'attr1', 'value': 'abc123'}) in seen, paths\n"
+      "assert '/policies/define-person-attribute' in paths, paths\n",
+      args);
+  unlink(secret);
+  unlink(config);
+  rmdir(dir);
+  free(secret);
+  free(config);
+  return ok ? 0 : fail("configure plan and re-run");
+}
+
 int main(int argc, char **argv) {
   if (argc < 2) {
     fprintf(stderr, "test name required\n");
@@ -513,6 +578,7 @@ int main(int argc, char **argv) {
   if (strcmp(name, "TestAForgedLeafBeforeTheRealCaIsRefused") == 0) return test_forged_leaf_is_refused();
   if (strcmp(name, "TestHostNameIsChecked") == 0) return test_host_name_is_checked();
   if (strcmp(name, "TestConfigureWritesTheWholeChain") == 0) return test_configure_writes_the_whole_chain();
+  if (strcmp(name, "TestConfigurePlanAndRerun") == 0) return test_configure_plan_and_rerun();
   fprintf(stderr, "unknown test %s\n", name);
   return 2;
 }

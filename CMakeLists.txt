@@ -19,12 +19,27 @@ else()
 endif()
 option(IYA_OIDC_BUILD_TESTS "Build the tests" ${IYA_OIDC_TOP_LEVEL})
 option(IYA_OIDC_BUILD_PROGRAMS "Build the demo and the command-line programs" ${IYA_OIDC_TOP_LEVEL})
+# The embedded iya-sts PEP (iya-pep-c), as oidc-caep-risc-rust's optional `pep`
+# feature. OFF builds the library without iya_pep: nothing is fetched, and a
+# configuration carrying a pep section is refused at load.
+option(IYA_OIDC_PEP "Build the embedded iya-sts PEP (fetches iya-pep-c at a pinned commit)" ON)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
 find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
+
+# The embedded PEP. The pin is that commit, not a branch. A failed clone fails
+# this build. Its own tests stay off: this library's suite covers the wiring.
+if(IYA_OIDC_PEP)
+  include(FetchContent)
+  FetchContent_Declare(iya_pep
+    GIT_REPOSITORY https://github.com/rcbj/iya-pep-c.git
+    GIT_TAG 1d6a8a2875267c1f3df0e2bca970963ca261f9c6)
+  set(IYA_PEP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(iya_pep)
+endif()
 
 # Static or shared as BUILD_SHARED_LIBS says (static when it is unset).
 add_library(iya_oidc
@@ -36,6 +51,11 @@ add_library(iya_oidc
   src/rp.cpp
   src/ssf.cpp
   src/util.cpp)
+if(IYA_OIDC_PEP)
+  target_sources(iya_oidc PRIVATE src/pep.cpp)
+  target_compile_definitions(iya_oidc PRIVATE IYA_OIDC_HAS_PEP)
+  target_link_libraries(iya_oidc PUBLIC iya::pep)
+endif()
 add_library(iya::oidc ALIAS iya_oidc)
 target_include_directories(iya_oidc
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -49,7 +69,11 @@ set_target_properties(iya_oidc PROPERTIES
   POSITION_INDEPENDENT_CODE ON
   VERSION ${PROJECT_VERSION}
   # 0.x: every minor version may break the ABI.
-  SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR})
+  SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}
+  # libiya_pep is installed beside this library. Debian's DT_RUNPATH on a
+  # consumer does not apply to a dependency of a dependency, so this library
+  # has to name its own directory.
+  INSTALL_RPATH "$ORIGIN")
 
 # The library, its public headers (include/ holds nothing else), and a CMake package:
 #   find_package(iya_oidc REQUIRED)
@@ -125,10 +149,59 @@ set(IYA_TRUST_TESTS
   TestAForgedLeafBeforeTheRealCaIsRefused
   TestHostNameIsChecked
   TestConfigureWritesTheWholeChain
+  TestConfigurePlanAndRerun
 )
 foreach(name ${IYA_TRUST_TESTS})
   add_test(NAME ${name} COMMAND oidc_trust_tests ${name})
   set_tests_properties(${name} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 180)
 endforeach()
 add_test(NAME CppSmoke COMMAND oidc_cpp_smoke)
+# The concurrency suite (tests/concurrency_tests.cpp): threads released together,
+# many rounds, each case a few seconds. The demo case starts the demo binary.
+if(TARGET oidc_tests)
+  add_executable(oidc_concurrency_tests tests/concurrency_tests.cpp tests/stub.cpp)
+  target_include_directories(oidc_concurrency_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  target_link_libraries(oidc_concurrency_tests PRIVATE iya_oidc Threads::Threads)
+  set(IYA_CONCURRENCY_TESTS
+    concurrency_MultipleUsersSignIn
+    concurrency_CallbackAcceptedOnce
+    concurrency_OneRefreshPerSession
+    concurrency_SessionsRefreshInParallel
+    concurrency_SignOutDuringRefresh
+    concurrency_JwksFetchedOnce
+    concurrency_SessionStoreUnderLoad
+    concurrency_TrackUntrackKeepsSubjects
+    concurrency_RevocationEndsOnlyThatPerson
+    concurrency_StopWaitsForCallbacks
+    concurrency_CApiGettersAreStable
+  )
+  foreach(name ${IYA_CONCURRENCY_TESTS})
+    add_test(NAME ${name} COMMAND oidc_concurrency_tests ${name})
+    set_tests_properties(${name} PROPERTIES TIMEOUT 120)
+  endforeach()
+  add_test(NAME concurrency_DemoServesUsersConcurrently
+           COMMAND oidc_concurrency_tests concurrency_DemoServesUsersConcurrently $<TARGET_FILE:oidc-caep-risc-demo>)
+  set_tests_properties(concurrency_DemoServesUsersConcurrently PROPERTIES TIMEOUT 120)
+endif()
+if(IYA_OIDC_PEP)
+  add_executable(oidc_pep_tests tests/pep_tests.cpp)
+  target_include_directories(oidc_pep_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_definitions(oidc_pep_tests PRIVATE IYA_OIDC_HAS_PEP)
+  target_link_libraries(oidc_pep_tests PRIVATE iya_oidc OpenSSL::Crypto)
+  add_test(NAME Pep COMMAND oidc_pep_tests)
+  set_tests_properties(Pep PROPERTIES TIMEOUT 120)
+  add_executable(oidc_demo_flow_tests tests/demo_flow.cpp demo/main.cpp)
+  target_include_directories(oidc_demo_flow_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_definitions(oidc_demo_flow_tests PRIVATE IYA_OIDC_DEMO_NO_MAIN IYA_OIDC_DEMO_FLOW)
+  target_link_libraries(oidc_demo_flow_tests PRIVATE iya_oidc OpenSSL::Crypto Threads::Threads)
+  add_test(NAME demo_flow_matches_the_policy COMMAND oidc_demo_flow_tests)
+  set_tests_properties(demo_flow_matches_the_policy PROPERTIES TIMEOUT 120)
+else()
+  # Built without the PEP: a pep section is refused at load, and the PEP's C
+  # API answers as for a relying party without one.
+  add_executable(oidc_no_pep_tests tests/no_pep.c)
+  target_link_libraries(oidc_no_pep_tests PRIVATE iya_oidc)
+  set_target_properties(oidc_no_pep_tests PROPERTIES LINKER_LANGUAGE CXX)
+  add_test(NAME TestAPepSectionIsRefusedWithoutThePep COMMAND oidc_no_pep_tests)
+endif()
 endif()
