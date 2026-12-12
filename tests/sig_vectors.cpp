@@ -9,6 +9,7 @@
 #include "vector_json.hpp"
 
 #include <openssl/evp.h>
+#include <openssl/hmac.h>
 
 #include <cstdio>
 #include <cstring>
@@ -324,6 +325,53 @@ void TestEveryInvalidVectorIsRefusedAsAnIdToken() {
   }
   check(ran > 0, "no invalid JWS vectors were found");
 }
+
+// RFC 7518 section 3.2: an HS* key is at least as long as the hash output. A
+// client secret one octet short is refused before any MAC with the signature
+// error; one of exactly that length verifies.
+std::string hmac_token(const std::string& alg, const EVP_MD* md, const std::string& secret) {
+  std::string input = b64url("{\"typ\":\"JWT\",\"alg\":\"" + alg + "\"}") + "." +
+                      b64url("{\"iss\":\"https://sts.example.test\",\"sub\":\"hmac-length\"}");
+  unsigned char mac[EVP_MAX_MD_SIZE];
+  unsigned int mac_len = 0;
+  HMAC(md, secret.data(), static_cast<int>(secret.size()), reinterpret_cast<const unsigned char*>(input.data()),
+       input.size(), mac, &mac_len);
+  return input + "." + b64url(mac, mac_len);
+}
+
+void TestAClientSecretShorterThanTheHashIsRefused() {
+  struct Row {
+    const char* alg;
+    const EVP_MD* md;
+    size_t need;
+  };
+  const Row rows[] = {{"HS256", EVP_sha256(), 32}, {"HS384", EVP_sha384(), 48}, {"HS512", EVP_sha512(), 64}};
+  for (const Row& row : rows) {
+    std::string alg = row.alg;
+    std::string exact(row.need, 'k');
+    std::string ok_token = hmac_token(alg, row.md, exact);
+    try {
+      iya::VerifyIDTokenSignature(ok_token, iya::IDTokenAlgs(), {}, exact);
+    } catch (const iya::OidcError& err) {
+      check(false, alg + " with a secret of exactly " + std::to_string(row.need) + " octets should verify: " +
+                       err.what());
+    }
+    std::string short_secret(row.need - 1, 'k');
+    std::string short_token = hmac_token(alg, row.md, short_secret);
+    std::string want = "the client secret is " + std::to_string(row.need - 1) + " octets; " + alg +
+                       " needs at least " + std::to_string(row.need) + " (RFC 7518 section 3.2)";
+    bool refused = false;
+    try {
+      iya::VerifyIDTokenSignature(short_token, iya::IDTokenAlgs(), {}, short_secret);
+    } catch (const iya::OidcError& err) {
+      refused = true;
+      check(err.code == kSignatureCode, alg + " short secret refused with " + err.code + ", not " + kSignatureCode);
+      check(std::string(err.what()).find(want) != std::string::npos,
+            alg + " short secret refused with \"" + err.what() + "\", not \"" + want + "\"");
+    }
+    check(refused, alg + " with a secret of " + std::to_string(row.need - 1) + " octets should be refused");
+  }
+}
 #endif
 
 const std::map<std::string, std::function<void()>>& cases() {
@@ -343,6 +391,7 @@ const std::map<std::string, std::function<void()>>& cases() {
 #if SIG_VECTORS_ID_TOKEN
       {"TestEveryValidVectorVerifiesAsAnIdToken", TestEveryValidVectorVerifiesAsAnIdToken},
       {"TestEveryInvalidVectorIsRefusedAsAnIdToken", TestEveryInvalidVectorIsRefusedAsAnIdToken},
+      {"TestAClientSecretShorterThanTheHashIsRefused", TestAClientSecretShorterThanTheHashIsRefused},
 #endif
   };
   return table;
