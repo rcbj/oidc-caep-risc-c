@@ -642,7 +642,16 @@ bool SignatureOK(const std::string &token, const std::string &alg, const Checks 
   }
   std::string signing = parts[0] + "." + parts[1];
   auto *bytes = reinterpret_cast<const uint8_t *>(signing.data());
-  if (StartsWith(alg, "HS")) return VerifyHMAC(checks.client_secret, alg, bytes, signing.size(), sig.data(), sig.size());
+  if (StartsWith(alg, "HS")) {
+    // RFC 7518 section 3.2: the key is at least as long as the hash output.
+    // A shorter client secret is refused before any MAC is computed.
+    size_t need = alg == "HS256" ? 32 : alg == "HS384" ? 48 : alg == "HS512" ? 64 : 0;
+    if (need && checks.client_secret.size() < need)
+      throw OidcError("signature", "the ID token was refused: the client secret is " +
+                                       std::to_string(checks.client_secret.size()) + " octets; " + alg +
+                                       " needs at least " + std::to_string(need) + " (RFC 7518 section 3.2)");
+    return VerifyHMAC(checks.client_secret, alg, bytes, signing.size(), sig.data(), sig.size());
+  }
   if (!sigalg::jws_supported(alg)) return false;
   J header = DecodePart(token, 0);
   std::string kid = KidOf(header);

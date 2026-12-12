@@ -173,7 +173,8 @@ set(IYA_SIG_VECTOR_TESTS
   TestEdDSACurveComesFromTheKey
   TestAnAkpKeyMustNameItsAlgorithm
   TestEveryValidVectorVerifiesAsAnIdToken
-  TestEveryInvalidVectorIsRefusedAsAnIdToken)
+  TestEveryInvalidVectorIsRefusedAsAnIdToken
+  TestAClientSecretShorterThanTheHashIsRefused)
 foreach(name ${IYA_SIG_VECTOR_TESTS})
   add_test(NAME ${name} COMMAND oidc_sig_vectors ${name})
 endforeach()
