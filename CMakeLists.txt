@@ -27,7 +27,8 @@ option(IYA_OIDC_PEP "Build the embedded iya-sts PEP (fetches iya-pep-c at a pinn
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-find_package(OpenSSL REQUIRED)
+# 3.5: ML-DSA, SLH-DSA and the message signature API (src/sigalg.cpp).
+find_package(OpenSSL 3.5 REQUIRED)
 find_package(Threads REQUIRED)
 
 # The embedded PEP. The pin is that commit, not a branch. A failed clone fails
@@ -49,6 +50,7 @@ add_library(iya_oidc
   src/http.cpp
   src/json.cpp
   src/rp.cpp
+  src/sigalg.cpp
   src/ssf.cpp
   src/util.cpp)
 if(IYA_OIDC_PEP)
@@ -156,6 +158,25 @@ foreach(name ${IYA_TRUST_TESTS})
   set_tests_properties(${name} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 180)
 endforeach()
 add_test(NAME CppSmoke COMMAND oidc_cpp_smoke)
+# The signature interop vectors (tests/vectors, made by iya-sts's signer) through the
+# SET receiver's check and the ID token validator's signature check.
+add_executable(oidc_sig_vectors tests/sig_vectors.cpp)
+target_include_directories(oidc_sig_vectors PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+target_compile_definitions(oidc_sig_vectors PRIVATE SIG_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors")
+target_link_libraries(oidc_sig_vectors PRIVATE iya_oidc OpenSSL::Crypto)
+set(IYA_SIG_VECTOR_TESTS
+  TestEveryValidJwsVectorVerifies
+  TestEveryInvalidJwsVectorIsRefused
+  TestHmacVectorsAreRefusedAsSecurityEventTokens
+  TestTheAlgorithmNamedEd25519Verifies
+  TestEveryListedAlgorithmHasAPassingVector
+  TestEdDSACurveComesFromTheKey
+  TestAnAkpKeyMustNameItsAlgorithm
+  TestEveryValidVectorVerifiesAsAnIdToken
+  TestEveryInvalidVectorIsRefusedAsAnIdToken)
+foreach(name ${IYA_SIG_VECTOR_TESTS})
+  add_test(NAME ${name} COMMAND oidc_sig_vectors ${name})
+endforeach()
 # The concurrency suite (tests/concurrency_tests.cpp): threads released together,
 # many rounds, each case a few seconds. The demo case starts the demo binary.
 if(TARGET oidc_tests)

@@ -47,7 +47,7 @@ Keep the transaction (`state`, nonce, code verifier) until the browser returns. 
 docker build --target test .
 ```
 
-The `test` stage is a sibling of the demo build. It runs `ctest` in Debian bookworm. GitHub Actions uses that command. Do not run the compiler or the library on the host. `docker build .` builds the demo and does not run the suite.
+The `test` stage is a sibling of the demo build. It runs `ctest` in Debian trixie (OpenSSL 3.5, the minimum: `src/sigalg.cpp` verifies ML-DSA and SLH-DSA). GitHub Actions uses that command. Do not run the compiler or the library on the host. `docker build .` builds the demo and does not run the suite.
 
 ## Live test and nightly
 
@@ -78,6 +78,10 @@ python scripts/configure_iya_sts.py --config demo/oidc.json
 ```
 
 Open `http://127.0.0.1:$PORT` after the provider is up. Do not bind port 3000 while another demo is already using it.
+
+## Signature algorithms
+
+`src/sigalg.cpp` verifies every signature iya-sts makes: JWS on SETs and ID tokens (ID tokens keep HS256/384/512) (README, Signature algorithms; the wire formats are sig-interop-vectors/SPEC.md). It needs OpenSSL 3.5 or later (ML-DSA and SLH-DSA): CMake, Conan and the trixie images ask for it, the code does not compile against older headers, and an older run-time libcrypto makes a post-quantum verification fail with "needs OpenSSL 3.5 or later". The composite ML-DSA half takes the Label as its FIPS 204 context; `EdDSA`'s curve is the key's `crv`. `tests/vectors` is iya-sts's interop data (data only, never iya-sts code); `tests/sig_vectors.cpp` runs it through the public verification path and fails when a listed algorithm has no vector that verifies. Do not list an algorithm without a vector.
 
 ## Notes another agent kept about this repository
 

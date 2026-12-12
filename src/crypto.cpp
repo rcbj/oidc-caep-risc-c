@@ -16,6 +16,7 @@
 #include <cstring>
 
 #include "b64.hpp"
+#include "sigalg.hpp"
 #include "iya/oidc.hpp"
 #include "util.hpp"
 
@@ -28,6 +29,20 @@ const AlgSpec kAlgs[] = {
     {"ES256", "EC", "sha256", "p1363"},  {"ES384", "EC", "sha384", "p1363"},  {"ES512", "EC", "sha512", "p1363"},
     {"EdDSA", "OKP", "", "eddsa"},       {"Ed25519", "OKP", "", "eddsa"},
     {"HS256", "oct", "sha256", "hmac"},  {"HS384", "oct", "sha384", "hmac"},  {"HS512", "oct", "sha512", "hmac"},
+    // Verified by src/sigalg.cpp only; this library does not sign with them.
+    {"ES256K", "EC", "sha256", "verify"},
+    {"ML-DSA-44", "AKP", "", "verify"},
+    {"ML-DSA-65", "AKP", "", "verify"},
+    {"ML-DSA-87", "AKP", "", "verify"},
+    {"SLH-DSA-SHA2-128s", "AKP", "", "verify"},
+    {"SLH-DSA-SHAKE-128s", "AKP", "", "verify"},
+    {"ML-DSA-44-ES256", "AKP", "", "verify"},
+    {"ML-DSA-65-ES256", "AKP", "", "verify"},
+    {"ML-DSA-65-ES384", "AKP", "", "verify"},
+    {"ML-DSA-87-ES384", "AKP", "", "verify"},
+    {"ML-DSA-44-Ed25519", "AKP", "", "verify"},
+    {"ML-DSA-65-Ed25519", "AKP", "", "verify"},
+    {"ML-DSA-87-Ed448", "AKP", "", "verify"},
 };
 
 const EVP_MD *MDOf(const char *hash) {
@@ -129,19 +144,24 @@ const AlgSpec *LookupAlg(const std::string &name) {
   return nullptr;
 }
 
-const std::vector<std::string> &AsymmetricAlgs() {
-  static const std::vector<std::string> algs = {"RS256", "RS384", "RS512", "PS256", "PS384", "PS512",
-                                                 "ES256", "ES384", "ES512", "EdDSA", "Ed25519"};
-  return algs;
-}
+const std::vector<std::string> &AsymmetricAlgs() { return sigalg::jws_algorithms(); }
 
 const std::vector<std::string> &SupportedJWSAlgs() { return AsymmetricAlgs(); }
+
+const std::vector<std::string> &IDTokenAlgs() {
+  static const std::vector<std::string> algs = [] {
+    std::vector<std::string> out = AsymmetricAlgs();
+    for (const char *name : {"HS256", "HS384", "HS512"}) out.push_back(name);
+    return out;
+  }();
+  return algs;
+}
 
 void FreeKey(EVP_PKEY *key) { EVP_PKEY_free(key); }
 
 EVP_PKEY *LoadPrivateKey(const std::string &pem, const std::string &alg) {
   const AlgSpec *spec = LookupAlg(alg);
-  if (!spec || std::strcmp(spec->mode, "hmac") == 0) {
+  if (!spec || std::strcmp(spec->mode, "hmac") == 0 || std::strcmp(spec->mode, "verify") == 0) {
     throw OidcError("config", Fmt("the private key could not be read as %s: unsupported algorithm", alg.c_str()));
   }
   if (pem.find("-----BEGIN") == std::string::npos) {
@@ -248,9 +268,30 @@ bool VerifyHMAC(const std::string &secret, const std::string &alg, const uint8_t
   if (!spec || std::strcmp(spec->mode, "hmac") != 0) return false;
   unsigned char mac[EVP_MAX_MD_SIZE];
   unsigned int maclen = 0;
+  // RFC 7518 section 3.2: the key is at least as long as the hash output.
+  if (secret.size() < static_cast<size_t>(EVP_MD_get_size(MDOf(spec->hash)))) return false;
   if (!HMAC(MDOf(spec->hash), secret.data(), static_cast<int>(secret.size()), input, len, mac, &maclen)) return false;
   if (maclen != sig_len) return false;
   return CRYPTO_memcmp(mac, sig, maclen) == 0;
+}
+
+sigalg::Jwk SigalgJwk(const J &jwk) {
+  sigalg::Jwk out;
+  auto text = [&](const char *name) {
+    const J *value = jwk.find(name);
+    return value && value->type == JType::String ? value->s : std::string();
+  };
+  out.kid = text("kid");
+  out.kty = text("kty");
+  out.crv = text("crv");
+  out.alg = text("alg");
+  out.use = text("use");
+  out.x = text("x");
+  out.y = text("y");
+  out.n = text("n");
+  out.e = text("e");
+  out.pub = text("pub");
+  return out;
 }
 
 EVP_PKEY *GenerateP256() {

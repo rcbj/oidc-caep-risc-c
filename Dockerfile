@@ -2,7 +2,7 @@
 # suite built with ThreadSanitizer (tests/tsan.sh). TSAN=required (CI) fails the
 # build where TSan cannot run; the default skips it out loud.
 # The demo image below does not run it.
-FROM debian:bookworm AS test
+FROM debian:trixie AS test
 ARG TSAN=auto
 # python3 and openssl run scripts/trust_chain.py in tests/trust.c.
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake pkg-config libssl-dev ca-certificates git python3 openssl && rm -rf /var/lib/apt/lists/*
@@ -39,7 +39,7 @@ RUN cmake -S . -B /tmp/build-nopep -DCMAKE_BUILD_TYPE=Release -DIYA_OIDC_PEP=OFF
        -Diya_oidc_EXPECTED_VERSION=$(tr -d '[:space:]' < VERSION) >/dev/null \
     && cmake --build /tmp/consumer-nopep >/dev/null && /tmp/consumer-nopep/consumer >/dev/null
 
-FROM debian:bookworm AS build
+FROM debian:trixie AS build
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake pkg-config libssl-dev ca-certificates git && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY CMakeLists.txt VERSION ./
@@ -50,7 +50,7 @@ COPY tests tests
 COPY demo/main.cpp demo/main.cpp
 RUN cmake -S . -B /tmp/build -DCMAKE_BUILD_TYPE=Release -DIYA_OIDC_PEP=ON && cmake --build /tmp/build --target oidc-caep-risc-demo
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl curl ca-certificates libssl3 && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=build /tmp/build/oidc-caep-risc-demo /app/oidc-caep-risc-demo

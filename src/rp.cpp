@@ -16,6 +16,7 @@
 
 #include "b64.hpp"
 #include "crypto.hpp"
+#include "sigalg.hpp"
 #include "http.hpp"
 #include "json.hpp"
 #include "util.hpp"
@@ -630,22 +631,6 @@ std::string KidOf(const J &header) {
   return {};
 }
 
-std::vector<const J *> Candidates(const std::vector<J> &jwks, const std::string &alg, const std::string &kid) {
-  const AlgSpec *spec = LookupAlg(alg);
-  if (!spec) return {};
-  std::vector<const J *> found;
-  for (const J &jwk : jwks) {
-    if (!kid.empty() && Sprint(jwk.find("kid")) != kid) continue;
-    if (Sprint(jwk.find("kty")) != spec->kty) continue;
-    const J *use = jwk.find("use");
-    if (use && use->type != JType::Null && !Sprint(use).empty() && Sprint(use) != "sig") continue;
-    const J *named = jwk.find("alg");
-    if (named && named->type != JType::Null && !Sprint(named).empty() && Sprint(named) != alg) continue;
-    found.push_back(&jwk);
-  }
-  return found;
-}
-
 bool SignatureOK(const std::string &token, const std::string &alg, const Checks &checks) {
   auto parts = SplitToken(token);
   if (parts.size() != 3) throw OidcError("signature", "the ID token is not a compact JWS: not a compact JWS");
@@ -658,20 +643,21 @@ bool SignatureOK(const std::string &token, const std::string &alg, const Checks 
   std::string signing = parts[0] + "." + parts[1];
   auto *bytes = reinterpret_cast<const uint8_t *>(signing.data());
   if (StartsWith(alg, "HS")) return VerifyHMAC(checks.client_secret, alg, bytes, signing.size(), sig.data(), sig.size());
+  if (!sigalg::jws_supported(alg)) return false;
   J header = DecodePart(token, 0);
-  auto keys = Candidates(checks.jwks, alg, KidOf(header));
-  if (keys.empty()) throw OidcError("signature", "signature verification failed: no applicable key");
-  for (const J *jwk : keys) {
-    EVP_PKEY *key = nullptr;
+  std::string kid = KidOf(header);
+  bool any = false;
+  for (const J &jwk : checks.jwks) {
+    sigalg::Jwk key = SigalgJwk(jwk);
+    if (!sigalg::jwk_applies(alg, kid, key)) continue;
+    any = true;
     try {
-      key = PublicKeyFromJWK(*jwk);
-    } catch (const std::exception &) {
-      continue;
+      if (sigalg::verify_jws(alg, key, signing, sig.data(), sig.size())) return true;
+    } catch (const sigalg::Unavailable &unavailable) {
+      throw OidcError("signature", std::string("the ID token cannot be verified: ") + unavailable.what());
     }
-    bool good = VerifySignature(key, alg, bytes, signing.size(), sig.data(), sig.size());
-    FreeKey(key);
-    if (good) return true;
   }
+  if (!any) throw OidcError("signature", "signature verification failed: no applicable key");
   return false;
 }
 
@@ -701,18 +687,8 @@ J ValidateIDToken(const std::string &token, const Checks &checks) {
     throw OidcError("validation", "the ID token typ is " + Sprint(typv) + ", not an ID token");
   if (typ.empty() && checks.require_typ && !checks.relax_typ)
     throw OidcError("validation", "the ID token has no typ header (JWT or application/jwt is required)");
-  if (StartsWith(alg, "HS") && checks.client_secret.empty())
-    throw OidcError("config", alg + " ID tokens need the client secret");
   J payload = DecodePart(token, 1);
-  bool ok = false;
-  try {
-    ok = SignatureOK(token, alg, checks);
-  } catch (const OidcError &) {
-    throw;
-  } catch (const std::exception &e) {
-    throw OidcError("signature", std::string("the ID token was refused: signature: ") + e.what());
-  }
-  if (!ok) throw OidcError("signature", "the ID token was refused: signature verification failed");
+  VerifyIDTokenSignature(token, checks.algorithms, checks.jwks, checks.client_secret);
   const J *iss = payload.find("iss");
   if (!iss || iss->type != JType::String || iss->s != checks.issuer)
     throw OidcError("validation", "the ID token was refused: issuer mismatch");
@@ -828,6 +804,30 @@ std::string TrimFloat(double v) {
 }
 
 }  // namespace
+
+void VerifyIDTokenSignature(const std::string &token, const std::vector<std::string> &algorithms,
+                            const std::vector<J> &jwks, const std::string &client_secret) {
+  J header = DecodePart(token, 0);
+  std::string alg = Sprint(header.find("alg"));
+  if (!ContainsString(algorithms, alg)) {
+    std::string shown = alg.empty() ? "(no alg)" : alg;
+    throw OidcError("signature", "the ID token is signed with " + shown + ", which this client does not accept");
+  }
+  if (StartsWith(alg, "HS") && client_secret.empty()) throw OidcError("config", alg + " ID tokens need the client secret");
+  Checks checks;
+  checks.algorithms = algorithms;
+  checks.jwks = jwks;
+  checks.client_secret = client_secret;
+  bool ok = false;
+  try {
+    ok = SignatureOK(token, alg, checks);
+  } catch (const OidcError &) {
+    throw;
+  } catch (const std::exception &e) {
+    throw OidcError("signature", std::string("the ID token was refused: signature: ") + e.what());
+  }
+  if (!ok) throw OidcError("signature", "the ID token was refused: signature verification failed");
+}
 
 OidcError::OidcError(std::string code_in, std::string message, std::string oauth)
     : std::runtime_error(std::move(message)), code(std::move(code_in)), oauth_error(std::move(oauth)) {}
