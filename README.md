@@ -164,11 +164,62 @@ The embedded PEP's C++ and C API (`docs/remote-pep.md`, *Decide*): `RelyingParty
 
 ## Signature algorithms
 
-Every signature an iya-sts identity provider can put on what this library receives is verified, by `src/sigalg.cpp` on OpenSSL. JWS (Security Event Tokens, ID tokens and signed UserInfo): `RS256` `RS384` `RS512` `PS256` `PS384` `PS512` `ES256` `ES384` `ES512` `ES256K` `EdDSA` (Ed25519 or Ed448: the key's `crv` decides, and it must be the curve the signature was made on) `Ed25519` `ML-DSA-44` `ML-DSA-65` `ML-DSA-87` `SLH-DSA-SHA2-128s` `SLH-DSA-SHAKE-128s`, and the composite ML-DSA algorithms `ML-DSA-44-ES256` `ML-DSA-65-ES256` `ML-DSA-65-ES384` `ML-DSA-87-ES384` `ML-DSA-44-Ed25519` `ML-DSA-65-Ed25519` `ML-DSA-87-Ed448` (draft-ietf-jose-pq-composite-sigs; the -07 and -03 encodings of the ECDSA half are both accepted, and both halves must verify). ID tokens may also be `HS256` `HS384` `HS512` when `idTokenSigningAlgs` names them; the client secret must be at least as long as the hash (RFC 7518 section 3.2). Security Event Tokens are never HMAC. An ID token's `at_hash`, `c_hash` and `s_hash` use the hash iya-sts uses for its `alg`, from an explicit table (`HashClaim`): SHA-256 for the *256 algorithms, ES256K, ML-DSA-44, SLH-DSA and ML-DSA-44/65-ES256; SHA-384 for the *384 ones, ML-DSA-65 and ML-DSA-65/87-ES384; SHA-512 for the *512 ones, EdDSA (both curves), Ed25519, ML-DSA-87 and the Ed25519 composites; SHAKE256 with a 114-octet output for ML-DSA-87-Ed448; SHA-256 otherwise. ML-DSA and SLH-DSA keys are `AKP` JWKs (RFC 9964) whose `alg` must name the token's algorithm. RSA keys under 2048 bits are refused. The verifier picks the key by `kid`, `kty`, curve and `alg`; a token's `alg` outside this list is refused with the list in the message.
+`src/sigalg.cpp` verifies, on OpenSSL, every signature an iya-sts identity provider can put on what this library receives: Security Event Tokens on the Shared Signals stream (`VerifyCompactJWSPayload`, the receiver's check), and ID Tokens and signed UserInfo responses (`application/jwt`) through the ID Token validator (`VerifyIDTokenSignature`). A Security Event Token may carry any asymmetric algorithm in the table. An ID Token or signed UserInfo is accepted only with an algorithm named in `idTokenSigningAlgs` (default `["RS256"]`) and advertised by the provider (see [Configuration](#configuration)); any row of the table may be named.
 
-**OpenSSL 3.5 or later is required** (ML-DSA, SLH-DSA and the FIPS 204 context string). CMake asks for it (`find_package(OpenSSL 3.5)`), the Conan recipe requires `openssl/[>=3.5 <4]`, the code does not compile against older headers, and a process that loads an older `libcrypto` at run time refuses a post-quantum signature with "needs OpenSSL 3.5 or later; this process runs …" instead of a verdict. The Docker images are Debian trixie (OpenSSL 3.5).
+| Algorithm | Kind | Verified on | Notes |
+|---|---|---|---|
+| `RS256` | RSA PKCS#1 v1.5, SHA-256 | SETs, ID Tokens, signed UserInfo | RSA key of 2048 bits or more |
+| `RS384` | RSA PKCS#1 v1.5, SHA-384 | SETs, ID Tokens, signed UserInfo | RSA key of 2048 bits or more |
+| `RS512` | RSA PKCS#1 v1.5, SHA-512 | SETs, ID Tokens, signed UserInfo | RSA key of 2048 bits or more |
+| `PS256` | RSA-PSS, SHA-256 | SETs, ID Tokens, signed UserInfo | RSA key of 2048 bits or more; salt = hash length |
+| `PS384` | RSA-PSS, SHA-384 | SETs, ID Tokens, signed UserInfo | RSA key of 2048 bits or more; salt = hash length |
+| `PS512` | RSA-PSS, SHA-512 | SETs, ID Tokens, signed UserInfo | RSA key of 2048 bits or more; salt = hash length |
+| `ES256` | ECDSA P-256, SHA-256 | SETs, ID Tokens, signed UserInfo | `EC` key, `crv` `P-256`; signature `r \|\| s` |
+| `ES384` | ECDSA P-384, SHA-384 | SETs, ID Tokens, signed UserInfo | `EC` key, `crv` `P-384`; signature `r \|\| s` |
+| `ES512` | ECDSA P-521, SHA-512 | SETs, ID Tokens, signed UserInfo | `EC` key, `crv` `P-521`; signature `r \|\| s` |
+| `ES256K` | ECDSA secp256k1, SHA-256 (RFC 8812) | SETs, ID Tokens, signed UserInfo | `EC` key, `crv` `secp256k1`; signature `r \|\| s` |
+| `EdDSA` | EdDSA (RFC 8037), Ed25519 and Ed448 | SETs, ID Tokens, signed UserInfo | `OKP` key; the key's `crv` decides, `Ed25519` or `Ed448` |
+| `Ed25519` | EdDSA Ed25519 (RFC 9864) | SETs, ID Tokens, signed UserInfo | `OKP` key with `crv` `Ed25519` only |
+| `ML-DSA-44` | ML-DSA (FIPS 204), pure, empty context | SETs, ID Tokens, signed UserInfo | `AKP` key (RFC 9964) whose `alg` is `ML-DSA-44`; registered in RFC 9964 |
+| `ML-DSA-65` | ML-DSA (FIPS 204), pure, empty context | SETs, ID Tokens, signed UserInfo | `AKP` key whose `alg` is `ML-DSA-65`; registered in RFC 9964 |
+| `ML-DSA-87` | ML-DSA (FIPS 204), pure, empty context | SETs, ID Tokens, signed UserInfo | `AKP` key whose `alg` is `ML-DSA-87`; registered in RFC 9964 |
+| `SLH-DSA-SHA2-128s` | SLH-DSA (FIPS 205), pure, empty context | SETs, ID Tokens, signed UserInfo | `AKP` key whose `alg` is `SLH-DSA-SHA2-128s`; JOSE post-quantum draft name |
+| `SLH-DSA-SHAKE-128s` | SLH-DSA (FIPS 205), pure, empty context | SETs, ID Tokens, signed UserInfo | `AKP` key whose `alg` is `SLH-DSA-SHAKE-128s`; JOSE post-quantum draft name |
+| `ML-DSA-44-ES256` | Composite ML-DSA-44 + ECDSA P-256 | SETs, ID Tokens, signed UserInfo | `AKP` key; draft-ietf-jose-pq-composite-sigs -03 and -07 name |
+| `ML-DSA-65-ES256` | Composite ML-DSA-65 + ECDSA P-256 | SETs, ID Tokens, signed UserInfo | `AKP` key; -03 and -07 name |
+| `ML-DSA-65-ES384` | Composite ML-DSA-65 + ECDSA P-384 | SETs, ID Tokens, signed UserInfo | `AKP` key; -07 name |
+| `ML-DSA-87-ES384` | Composite ML-DSA-87 + ECDSA P-384 | SETs, ID Tokens, signed UserInfo | `AKP` key; -03 and -07 name |
+| `ML-DSA-44-Ed25519` | Composite ML-DSA-44 + Ed25519 | SETs, ID Tokens, signed UserInfo | `AKP` key; -03 and -07 name |
+| `ML-DSA-65-Ed25519` | Composite ML-DSA-65 + Ed25519 | SETs, ID Tokens, signed UserInfo | `AKP` key; -03 name (dropped in -07) |
+| `ML-DSA-87-Ed448` | Composite ML-DSA-87 + Ed448 | SETs, ID Tokens, signed UserInfo | `AKP` key; -03 name (dropped in -07) |
+| `HS256` | HMAC SHA-256 | ID Tokens, signed UserInfo | client secret of 32 octets or more |
+| `HS384` | HMAC SHA-384 | ID Tokens, signed UserInfo | client secret of 48 octets or more |
+| `HS512` | HMAC SHA-512 | ID Tokens, signed UserInfo | client secret of 64 octets or more |
 
-`tests/sig_vectors.cpp` runs the interop vectors in `tests/vectors` (made by iya-sts's signer) through `VerifyCompactJWSPayload` (the receiver's check) and `VerifyIDTokenSignature` (the ID token validator's signature step): every valid one verifies, every altered one is refused with the `signature` error, and every algorithm on the list must have a vector that verifies.
+- **Composites** (draft-ietf-jose-pq-composite-sigs): both halves must verify, over `M' = Prefix || Label || 0x00 || PH(M)`. The ECDSA composites read both drafts' encodings: -07's `0x04 || x || y` key and DER signature, and -03's `x || y` key and `r || s` signature. `ML-DSA-65-Ed25519` and `ML-DSA-87-Ed448` are -03 names. Only `ML-DSA-44`, `ML-DSA-65` and `ML-DSA-87` are registered JOSE names (RFC 9964); the SLH-DSA and composite names are draft names.
+- **Keys:** chosen by the header's `kid`; with no `kid`, every published key that fits is tried. A key must fit the algorithm: its `kty`, an `EC` key's `crv`, an `OKP` key's `crv` (`EdDSA` verifies with the curve the key names), an `AKP` key's `alg`, and a key's own `alg` and `use`, when present, must agree. RSA keys under 2048 bits, or with an even exponent or an exponent of 1, are refused. The receiver fetches the transmitter's JWKS once more when no key fits or none verifies.
+- **Refused:** `none` (also as a configured ID Token algorithm), `HS256`/`HS384`/`HS512` on Security Event Tokens, every name not in the table (a Security Event Token's error lists the supported ones), and a header with `crit`.
+- **HMAC client secret:** an `HS*` ID Token is checked with the client secret, which must be at least as long as the hash: 32, 48 or 64 octets (RFC 7518 section 3.2). A shorter secret is not refused at configuration; every `HS*` signature then fails to verify. A client registered with a shorter secret needs a new one.
+- **`at_hash`, `c_hash`, `s_hash`:** the hash per algorithm is an explicit table (`HashClaim` in `src/rp.cpp`, iya-sts's table), never a rule read off the digits in the name; the claim is the left half of the hash, base64url.
+
+| `alg` | Hash |
+|---|---|
+| `RS256` `PS256` `ES256` `HS256` `ES256K` | SHA-256 |
+| `RS384` `PS384` `ES384` `HS384` | SHA-384 |
+| `RS512` `PS512` `ES512` `HS512` | SHA-512 |
+| `EdDSA` (Ed25519 and Ed448), `Ed25519` | SHA-512 |
+| `ML-DSA-44` | SHA-256 |
+| `ML-DSA-65` | SHA-384 |
+| `ML-DSA-87` | SHA-512 |
+| `SLH-DSA-SHA2-128s` `SLH-DSA-SHAKE-128s` | SHA-256 |
+| `ML-DSA-44-ES256` `ML-DSA-65-ES256` | SHA-256 |
+| `ML-DSA-65-ES384` `ML-DSA-87-ES384` | SHA-384 |
+| `ML-DSA-44-Ed25519` `ML-DSA-65-Ed25519` | SHA-512 |
+| `ML-DSA-87-Ed448` | SHAKE256, 114-octet output |
+| anything else | SHA-256 |
+
+- **Runtime:** OpenSSL 3.5 or later (Apache-2.0) does all of it, including ML-DSA, SLH-DSA and the FIPS 204 context string. CMake asks for it (`find_package(OpenSSL 3.5 REQUIRED)`), the Conan recipe requires `openssl/[>=3.5 <4]`, the code does not compile against older headers, and a process that loads an older `libcrypto` at run time refuses a post-quantum signature with "needs OpenSSL 3.5 or later; this process runs …" instead of a verdict. C++17 and CMake 3.16 or later; the Docker images are Debian trixie (OpenSSL 3.5).
+- **Interop:** `tests/sig_vectors.cpp` runs the vectors in `tests/vectors` (made by iya-sts's own signer) through `VerifyCompactJWSPayload` and `VerifyIDTokenSignature`: every valid one verifies, every altered one is refused with the `signature` error, HMAC vectors are refused as Security Event Tokens, and `TestEveryListedAlgorithmHasAPassingVector` fails if an algorithm on the list has no vector that verifies.
 
 ## Tests
 
