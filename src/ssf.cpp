@@ -19,6 +19,7 @@
 
 #include "b64.hpp"
 #include "crypto.hpp"
+#include "sigalg.hpp"
 #include "http.hpp"
 #include "json.hpp"
 #include "util.hpp"
@@ -253,8 +254,8 @@ Verified VerifyToken(const std::string &token, const std::vector<J> &keys) {
   if (header.type != JType::Object || payload.type != JType::Object)
     throw OidcError("signature", "the SET's header or payload is not a JSON object");
   std::string alg = Sprint(header.find("alg"));
-  const AlgSpec *spec = LookupAlg(alg);
-  if (!spec || std::strcmp(spec->mode, "hmac") == 0) {
+  std::string kty = sigalg::jws_kty(alg);
+  if (kty.empty()) {
     std::string shown = alg.empty() ? "(no alg)" : alg;
     throw OidcError("signature", "the SET is signed with " + shown + ", which this receiver does not verify (" +
                                      JoinComma(SupportedJWSAlgs()) + ")");
@@ -265,20 +266,15 @@ Verified VerifyToken(const std::string &token, const std::vector<J> &keys) {
   std::string kid;
   const J *kidv = header.find("kid");
   if (kidv && kidv->type == JType::String) kid = kidv->s;
-  std::vector<const J *> matched;
+  std::vector<sigalg::Jwk> matched;
   for (const J &jwk : keys) {
-    if (!kid.empty() && Sprint(jwk.find("kid")) != kid) continue;
-    if (Sprint(jwk.find("kty")) != spec->kty) continue;
-    const J *use = jwk.find("use");
-    if (use && use->type != JType::Null && !Sprint(use).empty() && Sprint(use) != "sig") continue;
-    const J *named = jwk.find("alg");
-    if (named && named->type != JType::Null && !Sprint(named).empty() && Sprint(named) != alg) continue;
-    matched.push_back(&jwk);
+    sigalg::Jwk key = SigalgJwk(jwk);
+    if (sigalg::jwk_applies(alg, kid, key)) matched.push_back(std::move(key));
   }
   if (matched.empty()) {
     std::string suffix;
     if (!kid.empty()) suffix = " with kid " + kid;
-    throw OidcError("signature", std::string("the transmitter publishes no ") + spec->kty + " signing key" + suffix);
+    throw OidcError("signature", "the transmitter publishes no " + kty + " signing key" + suffix);
   }
   std::vector<uint8_t> signature;
   try {
@@ -287,19 +283,13 @@ Verified VerifyToken(const std::string &token, const std::vector<J> &keys) {
     throw OidcError("signature", std::string("the SET's signature is not base64url: ") + e.what());
   }
   std::string data = parts[0] + "." + parts[1];
-  for (const J *jwk : matched) {
-    EVP_PKEY *key = nullptr;
+  for (const auto &key : matched) {
     try {
-      key = PublicKeyFromJWK(*jwk);
-    } catch (const OidcError &) {
-      throw;
-    } catch (const std::exception &e) {
-      throw OidcError("signature", e.what());
+      if (sigalg::verify_jws(alg, key, data, signature.data(), signature.size()))
+        return Verified{std::move(header), std::move(payload)};
+    } catch (const sigalg::Unavailable &unavailable) {
+      throw OidcError("signature", std::string("the SET cannot be verified: ") + unavailable.what());
     }
-    bool ok = VerifySignature(key, alg, reinterpret_cast<const uint8_t *>(data.data()), data.size(), signature.data(),
-                              signature.size());
-    FreeKey(key);
-    if (ok) return Verified{std::move(header), std::move(payload)};
   }
   throw OidcError("signature", "the SET's signature does not verify against the transmitter's keys");
 }

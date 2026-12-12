@@ -3,7 +3,7 @@
 @PACKAGE_INIT@
 
 include(CMakeFindDependencyMacro)
-find_dependency(OpenSSL)
+find_dependency(OpenSSL 3.5)
 find_dependency(Threads)
 # Only a build with the embedded PEP (IYA_OIDC_PEP=ON) links iya_pep.
 set(IYA_OIDC_PEP @IYA_OIDC_PEP@)
