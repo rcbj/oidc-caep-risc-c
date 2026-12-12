@@ -834,14 +834,52 @@ OidcError::OidcError(std::string code_in, std::string message, std::string oauth
 
 const char *DefaultScopes() { return kDefaultScopes; }
 
+// The hash of at_hash, c_hash and s_hash per ID token algorithm: iya-sts's table
+// (sig-interop-vectors/SPEC.md, addendum), never a rule read off the digits in the
+// name. ML-DSA-87-Ed448 is SHAKE256 with a 114-octet output; anything not listed is SHA-256.
 std::string HashClaim(const std::string &value, const std::string &alg) {
-  const EVP_MD *md = EVP_sha256();
-  if (alg == "EdDSA" || alg == "Ed25519" || alg.find("512") != std::string::npos) md = EVP_sha512();
-  else if (alg.find("384") != std::string::npos) md = EVP_sha384();
-  unsigned char sum[EVP_MAX_MD_SIZE];
-  unsigned int n = 0;
-  EVP_Digest(value.data(), value.size(), sum, &n, md, nullptr);
-  return B64URLEncode(sum, n / 2);
+  struct Row {
+    const char *alg;
+    const char *hash;  // OpenSSL digest name
+    size_t out;        // output octets
+  };
+  static const Row kRows[] = {
+      {"RS256", "SHA256", 32}, {"PS256", "SHA256", 32}, {"ES256", "SHA256", 32}, {"HS256", "SHA256", 32},
+      {"ES256K", "SHA256", 32},
+      {"RS384", "SHA384", 48}, {"PS384", "SHA384", 48}, {"ES384", "SHA384", 48}, {"HS384", "SHA384", 48},
+      {"RS512", "SHA512", 64}, {"PS512", "SHA512", 64}, {"ES512", "SHA512", 64}, {"HS512", "SHA512", 64},
+      {"EdDSA", "SHA512", 64}, {"Ed25519", "SHA512", 64},
+      {"ML-DSA-44", "SHA256", 32}, {"ML-DSA-65", "SHA384", 48}, {"ML-DSA-87", "SHA512", 64},
+      {"SLH-DSA-SHA2-128s", "SHA256", 32}, {"SLH-DSA-SHAKE-128s", "SHA256", 32},
+      {"ML-DSA-44-ES256", "SHA256", 32}, {"ML-DSA-65-ES256", "SHA256", 32},
+      {"ML-DSA-65-ES384", "SHA384", 48}, {"ML-DSA-87-ES384", "SHA384", 48},
+      {"ML-DSA-44-Ed25519", "SHA512", 64}, {"ML-DSA-65-Ed25519", "SHA512", 64},
+      {"ML-DSA-87-Ed448", "SHAKE256", 114},
+  };
+  const char *hash = "SHA256";
+  size_t out = 32;
+  for (const Row &row : kRows) {
+    if (alg == row.alg) {
+      hash = row.hash;
+      out = row.out;
+      break;
+    }
+  }
+  std::vector<unsigned char> sum(out);
+  EVP_MD *md = EVP_MD_fetch(nullptr, hash, nullptr);
+  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+  bool ok = md && ctx && EVP_DigestInit_ex(ctx, md, nullptr) == 1 &&
+            EVP_DigestUpdate(ctx, value.data(), value.size()) == 1;
+  if (ok && std::string(hash) == "SHAKE256") {
+    ok = EVP_DigestFinalXOF(ctx, sum.data(), out) == 1;
+  } else if (ok) {
+    unsigned int n = 0;
+    ok = EVP_DigestFinal_ex(ctx, sum.data(), &n) == 1 && n == out;
+  }
+  EVP_MD_CTX_free(ctx);
+  EVP_MD_free(md);
+  if (!ok) throw OidcError("validation", "the ID token hash claim could not be computed for " + alg);
+  return B64URLEncode(sum.data(), out / 2);
 }
 
 std::string ResolveConfigJSON(const std::string &raw_json, const std::string &base_dir) {
