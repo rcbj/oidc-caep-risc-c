@@ -177,6 +177,12 @@ set(IYA_SIG_VECTOR_TESTS
 foreach(name ${IYA_SIG_VECTOR_TESTS})
   add_test(NAME ${name} COMMAND oidc_sig_vectors ${name})
 endforeach()
+# at_hash / c_hash / s_hash: one test per row of iya-sts's per-algorithm table.
+add_executable(oidc_hash_claims tests/hash_claims.cpp)
+target_link_libraries(oidc_hash_claims PRIVATE iya_oidc)
+foreach(alg RS256 PS256 ES256 HS256 ES256K RS384 PS384 ES384 HS384 RS512 PS512 ES512 HS512 EdDSA Ed25519 ML-DSA-44 ML-DSA-65 ML-DSA-87 SLH-DSA-SHA2-128s SLH-DSA-SHAKE-128s ML-DSA-44-ES256 ML-DSA-65-ES256 ML-DSA-65-ES384 ML-DSA-87-ES384 ML-DSA-44-Ed25519 ML-DSA-65-Ed25519 ML-DSA-87-Ed448 unknown-alg)
+  add_test(NAME HashClaim_${alg} COMMAND oidc_hash_claims ${alg})
+endforeach()
 # The concurrency suite (tests/concurrency_tests.cpp): threads released together,
 # many rounds, each case a few seconds. The demo case starts the demo binary.
 if(TARGET oidc_tests)
