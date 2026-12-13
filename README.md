@@ -143,7 +143,7 @@ The accepted algorithms are `idTokenSigningAlgs` (default `["RS256"]`) narrowed 
 | `metadataFile` | Provider metadata already on disk. |
 | `metadata` | Provider metadata as an object, validated like discovered metadata. |
 | `privateKey` | PEM for `private_key_jwt`, as a literal, `env:NAME`, `file:path`, or a path. |
-| `privateKeyAlg` | Defaults to `RS256`. |
+| `privateKeyAlg` | The `private_key_jwt` client assertion's algorithm: `RS256` (default), `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384` or `ES512`, matching the key (see [Signed by the library](#signed-by-the-library)). |
 | `tlsCa` | The provider's TLS listener CA trust chain: PEM, inline, `file:`, `env:`, or a path (demo: `generated/idp-ca.pem`). Every certificate in it is a trust anchor, and the system roots are not added. A missing file or an empty env var omits the key, and the system roots are used. |
 | `par` | `auto` (default), `always`, or `never`. When the provider sets `require_pushed_authorization_requests`, `never` fails at creation and `auto` always pushes. `always` without a PAR endpoint fails at creation. |
 | `dpop` | `auto` (default), `always`, or `never`. |
@@ -163,6 +163,10 @@ The accepted algorithms are `idTokenSigningAlgs` (default `["RS256"]`) narrowed 
 The embedded PEP's C++ and C API (`docs/remote-pep.md`, *Decide*): `RelyingParty::Decide(login, PepAccess, userinfo)` and `DecideSession(session_id, PepAccess)` take action and resource properties and context and return a `PepDecision` with `obligations` and `advice`; in C, `iya_oidc_decide_access`, `iya_oidc_decide_session`, `iya_oidc_decision_free`, `iya_oidc_pep_status`, `iya_oidc_pep_built`, and `iya_oidc_receiver_options_init` / `iya_oidc_receiver_create` (TLS trust, `add_subjects`, `pep_of`).
 
 ## Signature algorithms
+
+This section has two parts: what the library verifies ([Verified](#verified)) and what it signs itself ([Signed by the library](#signed-by-the-library)). What it encrypts is in [Encryption algorithms](#encryption-algorithms).
+
+### Verified
 
 `src/sigalg.cpp` verifies, on OpenSSL, every signature an iya-sts identity provider can put on what this library receives: Security Event Tokens on the Shared Signals stream (`VerifyCompactJWSPayload`, the receiver's check), and ID Tokens and signed UserInfo responses (`application/jwt`) through the ID Token validator (`VerifyIDTokenSignature`). A Security Event Token may carry any asymmetric algorithm in the table. An ID Token or signed UserInfo is accepted only with an algorithm named in `idTokenSigningAlgs` (default `["RS256"]`) and advertised by the provider (see [Configuration](#configuration)); any row of the table may be named.
 
@@ -220,6 +224,25 @@ The embedded PEP's C++ and C API (`docs/remote-pep.md`, *Decide*): `RelyingParty
 
 - **Runtime:** OpenSSL 3.5 or later (Apache-2.0) does all of it, including ML-DSA, SLH-DSA and the FIPS 204 context string. CMake asks for it (`find_package(OpenSSL 3.5 REQUIRED)`), the Conan recipe requires `openssl/[>=3.5 <4]`, the code does not compile against older headers, and a process that loads an older `libcrypto` at run time refuses a post-quantum signature with "needs OpenSSL 3.5 or later; this process runs …" instead of a verdict. C++17 and CMake 3.16 or later; the Docker images are Debian trixie (OpenSSL 3.5).
 - **Interop:** `tests/sig_vectors.cpp` runs the vectors in `tests/vectors` (made by iya-sts's own signer) through `VerifyCompactJWSPayload` and `VerifyIDTokenSignature`: every valid one verifies, every altered one is refused with the `signature` error, HMAC vectors are refused as Security Event Tokens, and `TestEveryListedAlgorithmHasAPassingVector` fails if an algorithm on the list has no vector that verifies.
+
+### Signed by the library
+
+Read from the code (`src/rp.cpp`, `src/crypto.cpp`). Every signature is a compact JWS made with OpenSSL (`SignJWS`): RSA PKCS#1 v1.5 or RSA-PSS (salt = hash length, MGF1 with the same hash), or ECDSA with the DER signature converted to `r || s` padded to the curve size.
+
+| What is signed | Algorithms offered | Default | Key types / sizes | How it is chosen (config option) |
+|---|---|---|---|---|
+| `private_key_jwt` client assertion (RFC 7523) on every PAR and token request (code, refresh and client-credentials grants), header `{"alg","typ":"JWT"}` (no `kid`), claims `iss` = `sub` = client id, `aud` = the issuer, `jti`, `iat`, `exp` = `iat` + 60 s | `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512` | `RS256` | `RS*`/`PS*`: an RSA (`rsaEncryption`) PEM private key; the library sets no minimum size, so use 2048 bits or more. `ES256`/`ES384`/`ES512`: an EC key on P-256 / P-384 / P-521 respectively. The key is checked against the algorithm when the relying party is created. | `tokenEndpointAuthMethod: "private_key_jwt"`, `privateKey` (PEM), `privateKeyAlg`. The provider's `token_endpoint_auth_signing_alg_values_supported` is not consulted. |
+| DPoP proof (RFC 9449), header `{"typ":"dpop+jwt","alg":"ES256","jwk"}`, claims `jti`, `htm`, `htu`, `iat`, `nonce` when the server gave one, `ath` on resource requests | `ES256` only | `ES256` | EC P-256: generated in memory per relying party (`EVP_EC_gen("P-256")`), or the PEM `dpopKey` names, which must be P-256 | `dpop` (`auto` turns DPoP on only when the provider lists `ES256` in `dpop_signing_alg_values_supported`; `always` fails at creation otherwise; `never`), `dpopKey` |
+| Embedded PEP's own client assertion and DPoP proofs (built only with `IYA_OIDC_PEP=ON` and a `pep` section; signed by [`iya-pep-c`](https://github.com/rcbj/iya-pep-c) at the commit pinned in `CMakeLists.txt`) | `ES256` or `RS256`, decided by the key | by the key | `pep.assertionKey`: EC P-256 (`ES256`) or RSA of 2048 bits or more (`RS256`); it must differ from the `private_key_jwt` key and the DPoP key | `pep.assertionKey` ([docs/remote-pep.md](docs/remote-pep.md)) |
+
+- **Not signed:** the authorization request and the pushed authorization request are plain form parameters (no request object, no JAR); `client_secret_basic` and `client_secret_post` send the secret and sign nothing. The SSF receiver signs nothing of its own; its transmitter calls carry the relying party's DPoP proofs when the token is DPoP-bound.
+- **Not offered for signing:** `EdDSA` and `Ed25519` (an Ed25519 key is accepted when the relying party is created, but the assertion cannot be signed), `ES256K`, ML-DSA, SLH-DSA and the composites (verify only), `HS*` (no `client_secret_jwt`), and `none`.
+
+## Encryption algorithms
+
+This library performs no encryption or decryption. It neither sends nor accepts JWE: an ID Token, signed UserInfo response or Security Event Token that is not a three-part compact JWS (a five-part JWE included) is refused with the `signature` error ("not a compact JWS"), so a client registered for encrypted ID Tokens or UserInfo (`id_token_encrypted_response_alg`, `userinfo_encrypted_response_alg`) cannot sign in. It publishes no encryption key, and the session token cache (`MemorySessionStore`) keeps tokens in process memory unencrypted; a store given to `SetSessionStore` is responsible for protecting what it keeps. TLS is OpenSSL's, through the library's HTTP client (`src/http.cpp`, see [The iya-sts trust chain](#the-iya-sts-trust-chain-tlsca)), and is not counted here.
+
+**Other cryptography:** PKCE `S256` only (`code_challenge` = base64url SHA-256 of the verifier; a provider whose `code_challenge_methods_supported` omits `S256` is refused); DPoP `ath` = base64url SHA-256 of the access token; `dpop_jkt` = the RFC 7638 SHA-256 JWK thumbprint of the DPoP key; `state`, `nonce`, the PKCE verifier and generated session ids are 32 bytes from OpenSSL's CSPRNG (`RAND_bytes`), base64url; `jti` values are random version 4 UUIDs from the same CSPRNG; `at_hash`/`c_hash`/`s_hash` use the [table above](#verified).
 
 ## Tests
 
