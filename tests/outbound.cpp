@@ -285,7 +285,7 @@ std::string pem_of(EVP_PKEY *key) {
   return out;
 }
 
-EVP_PKEY *keygen(const char *type, const char *group = nullptr, int bits = 0) {
+EVP_PKEY *keygen(const char *type, const char *group = nullptr) {
   EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_name(nullptr, type, nullptr);
   EVP_PKEY *key = nullptr;
   EVP_PKEY_keygen_init(ctx);
@@ -294,9 +294,18 @@ EVP_PKEY *keygen(const char *type, const char *group = nullptr, int bits = 0) {
                             OSSL_PARAM_construct_end()};
     EVP_PKEY_CTX_set_params(ctx, params);
   }
-  if (bits) EVP_PKEY_CTX_set_rsa_keygen_bits(ctx, bits);
   EVP_PKEY_keygen(ctx, &key);
   EVP_PKEY_CTX_free(ctx);
+  return key;
+}
+
+// A 1024-bit RSA key read from a fixture (tests/vectors/outbound/rsa-1024-test-key.pem),
+// so the tests that check it is refused make no weak key.
+EVP_PKEY *small_rsa() {
+  std::string pem = read_file(std::string(OUTBOUND_VECTORS_DIR) + "/rsa-1024-test-key.pem");
+  BIO *bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
+  EVP_PKEY *key = PEM_read_bio_PrivateKey(bio, nullptr, nullptr, nullptr);
+  BIO_free(bio);
   return key;
 }
 
@@ -339,7 +348,7 @@ void TestPemKeysAreClassifiedByWhatTheyAre() {
   why = refusal(pem_of(x448));
   EVP_PKEY_free(x448);
   check(why.find("key-agreement") != std::string::npos, "X448 must be refused as a signing key: " + why);
-  EVP_PKEY *small = keygen("RSA", nullptr, 1024);
+  EVP_PKEY *small = small_rsa();
   why = refusal(pem_of(small));
   EVP_PKEY_free(small);
   check(why.find("2048") != std::string::npos, "a 1024-bit RSA key must be refused: " + why);
@@ -668,7 +677,7 @@ void TestEncryptionOptionsAreChecked() {
   over.set("idTokenEncryptedResponseAlg", iya::J::str("RSA1_5"));
   check(create_error(stub, over).find("not a JWE algorithm") != std::string::npos, "RSA1_5");
   iya::J small = iya::J::arr();
-  EVP_PKEY *rsa = keygen("RSA", nullptr, 1024);
+  EVP_PKEY *rsa = small_rsa();
   BIGNUM *n = nullptr;
   BIGNUM *e = nullptr;
   BIGNUM *d = nullptr;
