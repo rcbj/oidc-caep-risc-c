@@ -12,6 +12,7 @@
 
 #include "json.hpp"
 #include "sigalg.hpp"
+#include "signer.hpp"
 
 namespace iya {
 
@@ -28,10 +29,12 @@ const std::vector<std::string> &SupportedJWSAlgs();
 // SupportedJWSAlgs and HS256, HS384, HS512: what an ID token may be signed with.
 const std::vector<std::string> &IDTokenAlgs();
 
-EVP_PKEY *LoadPrivateKey(const std::string &pem, const std::string &alg);
 void FreeKey(EVP_PKEY *key);
 
-std::vector<uint8_t> SignJWS(EVP_PKEY *key, const std::string &alg, const uint8_t *input, size_t len);
+// A signing key from configuration text: a PEM private key, or a private JWK
+// (a JSON object). kid_out receives the JWK's kid ("" for PEM). Throws
+// OidcError("config") naming what (e.g. "the private key") and why.
+sigalg::Signer LoadSigner(const std::string &text, const std::string &what, std::string *kid_out = nullptr);
 bool VerifySignature(EVP_PKEY *key, const std::string &alg, const uint8_t *input, size_t len, const uint8_t *sig,
                      size_t sig_len);
 bool VerifyHMAC(const std::string &secret, const std::string &alg, const uint8_t *input, size_t len,

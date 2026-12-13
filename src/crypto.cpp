@@ -29,7 +29,7 @@ const AlgSpec kAlgs[] = {
     {"ES256", "EC", "sha256", "p1363"},  {"ES384", "EC", "sha384", "p1363"},  {"ES512", "EC", "sha512", "p1363"},
     {"EdDSA", "OKP", "", "eddsa"},       {"Ed25519", "OKP", "", "eddsa"},
     {"HS256", "oct", "sha256", "hmac"},  {"HS384", "oct", "sha384", "hmac"},  {"HS512", "oct", "sha512", "hmac"},
-    // Verified by src/sigalg.cpp only; this library does not sign with them.
+    // Verified by src/sigalg.cpp; src/signer.cpp signs with every asymmetric algorithm.
     {"ES256K", "EC", "sha256", "verify"},
     {"ML-DSA-44", "AKP", "", "verify"},
     {"ML-DSA-65", "AKP", "", "verify"},
@@ -159,88 +159,51 @@ const std::vector<std::string> &IDTokenAlgs() {
 
 void FreeKey(EVP_PKEY *key) { EVP_PKEY_free(key); }
 
-EVP_PKEY *LoadPrivateKey(const std::string &pem, const std::string &alg) {
-  const AlgSpec *spec = LookupAlg(alg);
-  if (!spec || std::strcmp(spec->mode, "hmac") == 0 || std::strcmp(spec->mode, "verify") == 0) {
-    throw OidcError("config", Fmt("the private key could not be read as %s: unsupported algorithm", alg.c_str()));
-  }
-  if (pem.find("-----BEGIN") == std::string::npos) {
-    throw OidcError("config", Fmt("the private key could not be read as %s: not a PEM key", alg.c_str()));
-  }
-  BIO *bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
-  if (!bio) throw OidcError("config", Fmt("the private key could not be read as %s: not a PEM key", alg.c_str()));
-  EVP_PKEY *key = PEM_read_bio_PrivateKey(bio, nullptr, nullptr, nullptr);
-  BIO_free(bio);
-  if (!key) {
-    std::string why = OsslText();
-    throw OidcError("config", "the private key could not be read as " + alg + ": " + why);
-  }
-  bool match = false;
-  if (std::strcmp(spec->kty, "RSA") == 0) match = EVP_PKEY_is_a(key, "RSA") == 1;
-  if (std::strcmp(spec->kty, "EC") == 0) {
-    if (EVP_PKEY_is_a(key, "EC") == 1) {
-      char curve[64];
-      size_t clen = 0;
-      if (EVP_PKEY_get_utf8_string_param(key, OSSL_PKEY_PARAM_GROUP_NAME, curve, sizeof curve, &clen) == 1) {
-        // OpenSSL names the curves prime256v1, secp384r1 and secp521r1.
-        std::string got = curve;
-        match = CurveName(alg) == got || OpenSSLCurve(alg) == got;
-      }
-    }
-  }
-  if (std::strcmp(spec->kty, "OKP") == 0) match = EVP_PKEY_is_a(key, "ED25519") == 1;
-  if (!match) {
-    EVP_PKEY_free(key);
-    throw OidcError("config", Fmt("the private key could not be read as %s: key type does not match %s", alg.c_str(),
-                                  alg.c_str()));
-  }
-  return key;
-}
-
-std::vector<uint8_t> SignJWS(EVP_PKEY *key, const std::string &alg, const uint8_t *input, size_t len) {
-  const AlgSpec *spec = LookupAlg(alg);
-  if (!spec || !key) throw OidcError("protocol", "the client assertion could not be signed: unsupported algorithm");
-  bool ecdsa = std::strcmp(spec->mode, "p1363") == 0;
-  if (std::strcmp(spec->mode, "pkcs1") != 0 && std::strcmp(spec->mode, "pss") != 0 && !ecdsa) {
-    throw OidcError("protocol", "the client assertion could not be signed: unsupported algorithm");
-  }
-  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
-  if (!ctx) throw OidcError("protocol", "the client assertion could not be signed: openssl");
-  EVP_PKEY_CTX *pctx = nullptr;
-  std::vector<uint8_t> sig;
+sigalg::Signer LoadSigner(const std::string &text, const std::string &what, std::string *kid_out) {
+  std::string trimmed = Trim(text);
   try {
-    if (EVP_DigestSignInit(ctx, &pctx, MDOf(spec->hash), nullptr, key) != 1) throw std::runtime_error(OsslText());
-    if (std::strcmp(spec->mode, "pss") == 0) {
-      EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PSS_PADDING);
-      EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, RSA_PSS_SALTLEN_DIGEST);
+    if (!trimmed.empty() && trimmed[0] == '{') {
+      J jwk;
+      try {
+        jwk = Parse(trimmed);
+      } catch (const std::exception &e) {
+        throw sigalg::KeyError(std::string("not a JWK: ") + e.what());
+      }
+      if (jwk.type != JType::Object) throw sigalg::KeyError("not a JWK object");
+      auto text_of = [&](const char *name) {
+        const J *v = jwk.find(name);
+        return v && v->type == JType::String ? v->s : std::string();
+      };
+      std::string use = text_of("use");
+      if (!use.empty() && use != "sig") throw sigalg::KeyError("the JWK's use is " + use + ", not sig");
+      sigalg::PrivateJwk p;
+      p.kty = text_of("kty");
+      p.crv = text_of("crv");
+      p.alg = text_of("alg");
+      p.x = text_of("x");
+      p.y = text_of("y");
+      p.d = text_of("d");
+      p.n = text_of("n");
+      p.e = text_of("e");
+      p.p = text_of("p");
+      p.q = text_of("q");
+      p.dp = text_of("dp");
+      p.dq = text_of("dq");
+      p.qi = text_of("qi");
+      p.pub = text_of("pub");
+      p.priv = text_of("priv");
+      sigalg::Signer signer = sigalg::Signer::FromJwk(p);
+      // A classical JWK's alg, when present, must be one this key signs.
+      if (!p.alg.empty() && p.kty != "AKP" && !signer.can_sign(p.alg))
+        throw sigalg::KeyError("the JWK's alg " + p.alg + " does not fit the key");
+      if (kid_out) *kid_out = text_of("kid");
+      return signer;
     }
-    if (EVP_DigestSignUpdate(ctx, input, len) != 1) throw std::runtime_error(OsslText());
-    size_t siglen = 0;
-    if (EVP_DigestSignFinal(ctx, nullptr, &siglen) != 1) throw std::runtime_error(OsslText());
-    sig.resize(siglen);
-    if (EVP_DigestSignFinal(ctx, sig.data(), &siglen) != 1) throw std::runtime_error(OsslText());
-    sig.resize(siglen);
-    if (ecdsa) {
-      // OpenSSL signs ECDSA as DER; a JWS carries r and s, each padded to the curve size.
-      const unsigned char *p = sig.data();
-      ECDSA_SIG *es = d2i_ECDSA_SIG(nullptr, &p, static_cast<long>(sig.size()));
-      if (!es) throw std::runtime_error(OsslText());
-      const BIGNUM *r = nullptr;
-      const BIGNUM *s = nullptr;
-      ECDSA_SIG_get0(es, &r, &s);
-      int size = CurveSize(alg);
-      std::vector<uint8_t> raw(static_cast<size_t>(size * 2));
-      bool ok = BN_bn2binpad(r, raw.data(), size) == size && BN_bn2binpad(s, raw.data() + size, size) == size;
-      ECDSA_SIG_free(es);
-      if (!ok) throw std::runtime_error("ECDSA signature does not fit the curve");
-      sig = std::move(raw);
-    }
-  } catch (const std::exception &e) {
-    EVP_MD_CTX_free(ctx);
-    throw OidcError("protocol", std::string("the client assertion could not be signed: ") + e.what());
+    if (kid_out) kid_out->clear();
+    return sigalg::Signer::FromPem(trimmed);
+  } catch (const sigalg::KeyError &e) {
+    throw OidcError("config", what + " cannot be used for signing: " + e.what());
   }
-  EVP_MD_CTX_free(ctx);
-  return sig;
 }
 
 bool VerifySignature(EVP_PKEY *key, const std::string &alg, const uint8_t *input, size_t len, const uint8_t *sig,

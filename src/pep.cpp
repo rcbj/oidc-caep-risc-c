@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "pep_wire.hpp"
+#include "crypto.hpp"
 
 #include "iya/oidc.hpp"
 
@@ -61,7 +62,12 @@ std::unique_ptr<PepBox> BuildPep(const J &config, const J &metadata) {
   std::string private_pem = Sprint(config.find("privateKeyPem"));
   if (!private_pem.empty()) {
     auto got = iya::pep::PemThumbprint(private_pem);
-    if (got && *got == thumb)
+    bool same = got && *got == thumb;
+    try {
+      same = same || LoadSigner(private_pem, "the private key").thumbprint() == thumb;
+    } catch (const std::exception &) {
+    }
+    if (same)
       throw OidcError("config",
                       "pep.assertionKey is the private_key_jwt key; the PEP needs a key of its own");
   }
@@ -72,11 +78,11 @@ void RefuseSharedDpop(PepBox &box, const std::string &dpop_pem, const std::strin
   if (dpop_jkt.empty()) return;
   std::string thumb = box.pep.KeyThumbprint();
   bool clash = false;
+  // dpop_jkt is the RFC 7638 thumbprint of the DPoP key, read or generated.
+  clash = dpop_jkt == thumb;
   if (!dpop_pem.empty()) {
     auto got = iya::pep::PemThumbprint(dpop_pem);
-    clash = got && *got == thumb;
-  } else {
-    clash = dpop_jkt == thumb;
+    clash = clash || (got && *got == thumb);
   }
   if (clash)
     throw OidcError("config", "pep.assertionKey is the DPoP key; the PEP needs a key of its own");

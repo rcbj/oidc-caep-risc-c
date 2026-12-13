@@ -43,6 +43,22 @@ SubjectFields SubjectOfJSON(const std::string &sub_id_json, const std::string &i
 // Resolved configuration JSON. signals is omitted when CAEP/RISC stay on.
 std::string ResolveConfigJSON(const std::string &raw_json, const std::string &base_dir);
 
+// Keys for registering this client with the provider. A new private JWK (JSON
+// text) with kid and use set. GenerateSigningKey: for privateKey / dpopKey,
+// any algorithm SigningAlgorithms() lists ("EdDSA" makes an Ed25519 key; RS*
+// and PS* make RSA-3072). GenerateEncryptionKey: for encryptionKeys, any
+// algorithm EncryptionAlgorithms() lists, with alg set (iya-sts uses an AKP key
+// only for exactly its alg). Throws OidcError("config").
+std::string GenerateSigningKey(const std::string &alg, const std::string &kid);
+std::string GenerateEncryptionKey(const std::string &alg, const std::string &kid);
+// The public JWK of a private JWK or PEM key this library signs with (kid and use "sig" kept).
+std::string PublicSigningJwk(const std::string &private_key, const std::string &kid);
+// What the library signs client assertions and DPoP proofs with, and the JWE
+// algorithms and encryptions it decrypts (CBC-HMAC only with allowCbcJwe).
+const std::vector<std::string> &SigningAlgorithms();
+const std::vector<std::string> &EncryptionAlgorithms();
+std::vector<std::string> ContentEncryptions(bool allow_cbc);
+
 struct Transaction {
   std::string state;
   std::string nonce;
@@ -250,6 +266,10 @@ class RelyingParty {
                          const std::string &dpop_nonce);
   bool dpop() const;
   std::string dpop_jkt() const;
+  // {"keys":[...]}: the public JWKs to register for this client: the
+  // private_key_jwt key (use "sig", with its kid and alg) and every key of
+  // encryptionKeys (use "enc"). Never a private member.
+  std::string ClientJwks() const;
 
   bool signals_off() const;
   std::string client_id() const;

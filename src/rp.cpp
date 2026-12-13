@@ -16,6 +16,8 @@
 
 #include "b64.hpp"
 #include "crypto.hpp"
+#include "jwe.hpp"
+#include "signer.hpp"
 #include "sigalg.hpp"
 #include "http.hpp"
 #include "json.hpp"
@@ -161,7 +163,10 @@ J ValidateProviderMetadata(const J &raw, const std::string &expected) {
     if (v && v->type != JType::Null) metadata.set(key, J::str(MustURL(v, key)));
   }
   for (const char *key : {"token_endpoint_auth_methods_supported", "code_challenge_methods_supported", "scopes_supported",
-                          "grant_types_supported", "dpop_signing_alg_values_supported"}) {
+                          "grant_types_supported", "dpop_signing_alg_values_supported",
+                          "token_endpoint_auth_signing_alg_values_supported", "id_token_encryption_alg_values_supported",
+                          "id_token_encryption_enc_values_supported", "userinfo_encryption_alg_values_supported",
+                          "userinfo_encryption_enc_values_supported"}) {
     const J *v = raw.find(key);
     if (!v || v->type == JType::Null) continue;
     std::vector<std::string> list;
@@ -289,6 +294,7 @@ std::string SecretValue(const std::string &raw, const std::string &base, const s
 }
 
 std::string KeyValue(const std::string &raw, const std::string &base, const std::string &what) {
+  if (!Trim(raw).empty() && Trim(raw)[0] == '{') return Trim(raw);  // a JWK written inline
   if (StartsWith(raw, "env:") || StartsWith(raw, "file:") || raw.find("-----BEGIN") != std::string::npos)
     return SecretValue(raw, base, what);
   std::string path = JoinPath(base, raw);
@@ -508,6 +514,56 @@ J Resolve(const J &raw, const std::string &base) {
   if (dk && dk->type != JType::Null && !Sprint(dk).empty()) dpop_key = KeyValue(Sprint(dk), base, "the DPoP key");
   if (method == "private_key_jwt" && private_key.empty())
     throw OidcError("config", "private_key_jwt needs privateKey");
+  // encryptionKeys: private JWKs (an array, a JWK Set, or a file holding either)
+  // that JWE ID Tokens and UserInfo responses are decrypted with.
+  J encryption_keys = J::arr();
+  const J *ek = raw.find("encryptionKeys");
+  if (ek && ek->type != JType::Null) {
+    J doc = *ek;
+    if (ek->type == JType::String) {
+      std::string text = KeyValue(ek->s, base, "the encryption keys");
+      try {
+        doc = Parse(text);
+      } catch (const std::exception &e) {
+        throw OidcError("config", std::string("encryptionKeys is not a JWK Set: ") + e.what());
+      }
+    }
+    if (doc.type == JType::Object && doc.find("keys")) doc = *doc.find("keys");
+    else if (doc.type == JType::Object) {
+      J one = J::arr();
+      one.a.push_back(doc);
+      doc = one;
+    }
+    if (doc.type != JType::Array) throw OidcError("config", "encryptionKeys must be a JWK Set, a list of JWKs, or a file holding one");
+    encryption_keys = doc;
+  }
+  bool allow_cbc = false;
+  const J *cbc_v = raw.find("allowCbcJwe");
+  if (cbc_v && cbc_v->type != JType::Null) {
+    if (cbc_v->type != JType::Bool) throw OidcError("config", "allowCbcJwe must be true or false");
+    allow_cbc = cbc_v->b;
+  }
+  J encryption_pins = J::obj();
+  for (const char *prefix : {"idToken", "userinfo"}) {
+    std::string alg_name = std::string(prefix) + "EncryptedResponseAlg";
+    std::string enc_name = std::string(prefix) + "EncryptedResponseEnc";
+    std::string alg = Trim(Sprint(raw.find(alg_name)));
+    std::string enc = Trim(Sprint(raw.find(enc_name)));
+    if (alg.empty() && !enc.empty()) throw OidcError("config", enc_name + " needs " + alg_name);
+    if (alg.empty()) continue;
+    if (!ContainsString(jwe::algorithms(), alg))
+      throw OidcError("config", Fmt("%s %s is not a JWE algorithm this library decrypts", alg_name.c_str(), alg.c_str()));
+    bool integrated = alg.rfind("HPKE-", 0) == 0 && alg.find("-KE") == std::string::npos;
+    if (integrated && !enc.empty())
+      throw OidcError("config", Fmt("%s %s is Integrated HPKE, which has no enc", alg_name.c_str(), alg.c_str()));
+    if (!integrated && enc.empty()) enc = "A256GCM";
+    if (!enc.empty() && !ContainsString(jwe::encryptions(true), enc))
+      throw OidcError("config", Fmt("%s %s is not a JWE enc this library decrypts", enc_name.c_str(), enc.c_str()));
+    if (!enc.empty() && !ContainsString(jwe::encryptions(allow_cbc), enc))
+      throw OidcError("config", Fmt("%s %s is CBC-HMAC; set allowCbcJwe to accept it", enc_name.c_str(), enc.c_str()));
+    encryption_pins.set(alg_name, J::str(alg));
+    if (!enc.empty()) encryption_pins.set(enc_name, J::str(enc));
+  }
   std::string tls_ca;
   bool has_ca = ReadTrust(raw.find("tlsCa"), base, tls_ca);
   std::string post = Trim(FirstString(raw, {"postLogoutRedirectUri", "post_logout_redirect_uri"}));
@@ -548,9 +604,16 @@ J Resolve(const J &raw, const std::string &base) {
   out.set("clientId", J::str(client_id));
   if (!client_secret.empty()) out.set("clientSecret", J::str(client_secret));
   if (!private_key.empty()) out.set("privateKeyPem", J::str(private_key));
+  // privateKeyAlg, when not given, is the key's own (RS256 for an RSA key).
   const J *pka = raw.find("privateKeyAlg");
-  if (pka && pka->type != JType::Null && !Sprint(pka).empty()) out.set("privateKeyAlg", *pka);
-  else out.set("privateKeyAlg", J::str("RS256"));
+  if (pka && pka->type != JType::Null && !Sprint(pka).empty()) out.set("privateKeyAlg", J::str(Trim(Sprint(pka))));
+  const J *pkk = raw.find("privateKeyKid");
+  if (pkk && pkk->type != JType::Null && !Sprint(pkk).empty()) out.set("privateKeyKid", J::str(Trim(Sprint(pkk))));
+  const J *dka = raw.find("dpopAlg");
+  if (dka && dka->type != JType::Null && !Sprint(dka).empty()) out.set("dpopAlg", J::str(Trim(Sprint(dka))));
+  if (!encryption_keys.a.empty()) out.set("encryptionKeys", encryption_keys);
+  if (allow_cbc) out.set("allowCbcJwe", J::boolean(true));
+  for (const auto &kv : encryption_pins.o) out.set(kv.first, kv.second);
   out.set("tokenEndpointAuthMethod", J::str(method));
   out.set("redirectUri", J::str(checked_redirect));
   if (!post.empty()) out.set("postLogoutRedirectUri", J::str(CheckRedirect(post, "postLogoutRedirectUri")));
@@ -979,8 +1042,17 @@ struct SessionSlot {
 struct RelyingParty::Impl {
   J config;
   J metadata;
-  EVP_PKEY *key = nullptr;
-  EVP_PKEY *dpop_key = nullptr;
+  // The private_key_jwt key, its algorithm and the kid the assertion names.
+  std::unique_ptr<sigalg::Signer> key;
+  std::string assertion_alg;
+  std::string assertion_kid;
+  // The DPoP key and its algorithm.
+  std::unique_ptr<sigalg::Signer> dpop_key;
+  std::string dpop_alg;
+  // JWE decryption keys and what the client registered for ID tokens and UserInfo.
+  jwe::KeySet enc_keys;
+  jwe::Options id_token_jwe;
+  jwe::Options userinfo_jwe;
   J dpop_jwk;
   std::string dpop_jkt;
   std::vector<std::string> algs;
@@ -999,9 +1071,35 @@ struct RelyingParty::Impl {
   SingleFlight<std::vector<J>> jwks_flight;
   std::unique_ptr<PepBox> pep;
 
-  ~Impl() {
-    FreeKey(key);
-    FreeKey(dpop_key);
+  // A JWE (five parts) is decrypted and its inner token returned; it must be a
+  // signed JWS (OpenID Connect Core 10.2: signed, then encrypted). A plain
+  // token is returned as it is, unless the client registered encryption for it.
+  std::string Open(const std::string &token, bool userinfo) const {
+    const char *what = userinfo ? "the UserInfo response" : "the ID token";
+    const jwe::Options &options = userinfo ? userinfo_jwe : id_token_jwe;
+    size_t dots = 0;
+    for (char c : token)
+      if (c == '.') dots++;
+    if (dots != 4) {
+      if (!options.required_alg.empty())
+        throw OidcError("validation", std::string(what) + " is not encrypted, and this client registered " +
+                                          options.required_alg + " for it");
+      return token;
+    }
+    if (enc_keys.empty())
+      throw OidcError("validation", std::string(what) + " is encrypted (JWE), and this client has no encryptionKeys");
+    jwe::Decrypted opened;
+    try {
+      opened = jwe::Decrypt(token, enc_keys, options);
+    } catch (const jwe::Error &e) {
+      throw OidcError("validation", std::string(what) + " was refused: " + e.what());
+    }
+    size_t inner_dots = 0;
+    for (char c : opened.plaintext)
+      if (c == '.') inner_dots++;
+    if (inner_dots != 2)
+      throw OidcError("validation", std::string(what) + " is encrypted but not signed; an unsigned token is refused");
+    return opened.plaintext;
   }
 
   std::string Ca() const { return CaOf(config); }
@@ -1099,7 +1197,7 @@ struct RelyingParty::Impl {
     }
     J header = J::obj();
     header.set("typ", J::str("dpop+jwt"));
-    header.set("alg", J::str("ES256"));
+    header.set("alg", J::str(dpop_alg));
     header.set("jwk", dpop_jwk);
     J claims = J::obj();
     claims.set("jti", J::str(Uuid4()));
@@ -1109,7 +1207,12 @@ struct RelyingParty::Impl {
     if (!nonce.empty()) claims.set("nonce", J::str(nonce));
     if (!access_token.empty()) claims.set("ath", J::str(SHA256B64URL(access_token)));
     std::string signing = B64URLEncode(Stringify(header)) + "." + B64URLEncode(Stringify(claims));
-    auto sig = SignJWS(dpop_key, "ES256", reinterpret_cast<const uint8_t *>(signing.data()), signing.size());
+    std::vector<unsigned char> sig;
+    try {
+      sig = dpop_key->sign(dpop_alg, signing.data(), signing.size());
+    } catch (const sigalg::KeyError &e) {
+      throw OidcError("protocol", std::string("the DPoP proof could not be signed: ") + e.what());
+    }
     return signing + "." + B64URLEncode(sig.data(), sig.size());
   }
 
@@ -1129,12 +1232,12 @@ struct RelyingParty::Impl {
       return;
     }
     if (!key) throw OidcError("config", "private_key_jwt has no signing key");
-    std::string alg = Sprint(config.find("privateKeyAlg"));
-    if (alg.empty()) alg = "RS256";
+    const std::string &alg = assertion_alg;
     std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
     J header = J::obj();
     header.set("alg", J::str(alg));
     header.set("typ", J::str("JWT"));
+    if (!assertion_kid.empty()) header.set("kid", J::str(assertion_kid));
     J claims = J::obj();
     claims.set("iss", J::str(client_id));
     claims.set("sub", J::str(client_id));
@@ -1145,7 +1248,12 @@ struct RelyingParty::Impl {
     std::string hb = Stringify(header);
     std::string pb = Stringify(claims);
     std::string signing = B64URLEncode(hb) + "." + B64URLEncode(pb);
-    auto sig = SignJWS(key, alg, reinterpret_cast<const uint8_t *>(signing.data()), signing.size());
+    std::vector<unsigned char> sig;
+    try {
+      sig = key->sign(alg, signing.data(), signing.size());
+    } catch (const sigalg::KeyError &e) {
+      throw OidcError("protocol", std::string("the client assertion could not be signed: ") + e.what());
+    }
     std::string assertion = signing + "." + B64URLEncode(sig.data(), sig.size());
     AddField(fields, "client_id", client_id);
     AddField(fields, "client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
@@ -1350,9 +1458,63 @@ std::unique_ptr<RelyingParty> RelyingParty::Make(const std::string &resolved_jso
   auto impl = std::make_unique<Impl>();
   std::string pem = Sprint(config.find("privateKeyPem"));
   if (!pem.empty()) {
+    std::string jwk_kid;
+    impl->key = std::make_unique<sigalg::Signer>(LoadSigner(pem, "the private key", &jwk_kid));
     std::string alg = Sprint(config.find("privateKeyAlg"));
-    if (alg.empty()) alg = "RS256";
-    impl->key = LoadPrivateKey(pem, alg);
+    if (alg.empty()) alg = impl->key->default_algorithm();
+    if (!impl->key->can_sign(alg))
+      throw OidcError("config", "privateKeyAlg " + alg + " does not fit the private key, which signs " +
+                                    JoinComma(impl->key->algorithms()));
+    std::vector<std::string> assertion_algs;
+    if (method == "private_key_jwt" &&
+        AsStringList(metadata.find("token_endpoint_auth_signing_alg_values_supported"), assertion_algs) &&
+        !assertion_algs.empty() && !ContainsString(assertion_algs, alg))
+      throw OidcError("discovery", "the provider does not advertise " + alg +
+                                       " in token_endpoint_auth_signing_alg_values_supported");
+    impl->assertion_alg = alg;
+    impl->assertion_kid = Sprint(config.find("privateKeyKid"));
+    if (impl->assertion_kid.empty()) impl->assertion_kid = jwk_kid;
+  }
+  {
+    const J *keys = config.find("encryptionKeys");
+    if (keys && keys->type == JType::Array && !keys->a.empty()) {
+      try {
+        impl->enc_keys = jwe::KeySet::FromJwks(keys->a);
+      } catch (const jwe::Error &e) {
+        throw OidcError("config", std::string("encryptionKeys: ") + e.what());
+      }
+    }
+    bool allow_cbc = IsExactTrue(config.find("allowCbcJwe"));
+    struct Pin {
+      const char *alg_name;
+      const char *enc_name;
+      const char *advertised_algs;
+      const char *advertised_encs;
+      jwe::Options *options;
+    };
+    Pin pins[] = {
+        {"idTokenEncryptedResponseAlg", "idTokenEncryptedResponseEnc", "id_token_encryption_alg_values_supported",
+         "id_token_encryption_enc_values_supported", &impl->id_token_jwe},
+        {"userinfoEncryptedResponseAlg", "userinfoEncryptedResponseEnc", "userinfo_encryption_alg_values_supported",
+         "userinfo_encryption_enc_values_supported", &impl->userinfo_jwe},
+    };
+    for (const Pin &pin : pins) {
+      pin.options->allow_cbc = allow_cbc;
+      std::string alg = Sprint(config.find(pin.alg_name));
+      std::string enc = Sprint(config.find(pin.enc_name));
+      if (alg.empty()) continue;
+      if (!impl->enc_keys.Serves(alg))
+        throw OidcError("config", std::string(pin.alg_name) + " is " + alg + ", and no key in encryptionKeys fits it");
+      std::vector<std::string> listed;
+      if (AsStringList(metadata.find(pin.advertised_algs), listed) && !listed.empty() && !ContainsString(listed, alg))
+        throw OidcError("discovery", Fmt("the provider does not advertise %s in %s", alg.c_str(), pin.advertised_algs));
+      listed.clear();
+      if (!enc.empty() && AsStringList(metadata.find(pin.advertised_encs), listed) && !listed.empty() &&
+          !ContainsString(listed, enc))
+        throw OidcError("discovery", Fmt("the provider does not advertise %s in %s", enc.c_str(), pin.advertised_encs));
+      pin.options->required_alg = alg;
+      pin.options->required_enc = enc;
+    }
   }
   std::string pinned = Sprint(config.find("idTokenSignedResponseAlg"));
   std::vector<std::string> listed;
@@ -1364,16 +1526,42 @@ std::unique_ptr<RelyingParty> RelyingParty::Make(const std::string &resolved_jso
   if (dpop.empty()) dpop = "auto";
   std::vector<std::string> dpop_algs;
   AsStringList(metadata.find("dpop_signing_alg_values_supported"), dpop_algs);
-  bool es256 = ContainsString(dpop_algs, "ES256");
+  // The DPoP algorithm: dpopAlg, else the dpopKey's own, else ES256 (a key is
+  // generated for it when no dpopKey is given).
+  std::string dpop_alg = Sprint(config.find("dpopAlg"));
+  std::unique_ptr<sigalg::Signer> dpop_signer;
+  if (dpop != "never") {
+    std::string dpop_text = Sprint(config.find("dpopKeyPem"));
+    if (!dpop_text.empty()) {
+      dpop_signer = std::make_unique<sigalg::Signer>(LoadSigner(dpop_text, "the DPoP key"));
+      if (dpop_alg.empty()) dpop_alg = dpop_signer->default_algorithm();
+      if (!dpop_signer->can_sign(dpop_alg))
+        throw OidcError("config", "dpopAlg " + dpop_alg + " does not fit the DPoP key, which signs " +
+                                      JoinComma(dpop_signer->algorithms()));
+      if (dpop_signer->crv() == "Ed448")
+        throw OidcError("config", "an Ed448 DPoP key is refused by iya-sts until rcbj/iya-sts#2708 is fixed; "
+                                  "use an Ed25519 key for EdDSA");
+    }
+    if (dpop_alg.empty()) dpop_alg = "ES256";
+    if (!ContainsString(sigalg::signing_algorithms(), dpop_alg))
+      throw OidcError("config", "dpopAlg " + dpop_alg + " is not an algorithm this library signs DPoP proofs with (" +
+                                    JoinComma(sigalg::signing_algorithms()) + ")");
+  }
+  bool dpop_listed = ContainsString(dpop_algs, dpop_alg);
   if (dpop == "always" && dpop_algs.empty())
     throw OidcError("discovery", "dpop is always, and the provider does not advertise dpop_signing_alg_values_supported");
-  if (dpop == "always" && !es256)
-    throw OidcError("discovery", "dpop is always, and the provider does not advertise ES256 for DPoP proofs");
-  if (dpop != "never" && es256) {
-    std::string dpop_pem = Sprint(config.find("dpopKeyPem"));
-    impl->dpop_key = dpop_pem.empty() ? GenerateP256() : LoadPrivateKey(dpop_pem, "ES256");
-    impl->dpop_jwk = PublicJWKOfP256(impl->dpop_key);
-    impl->dpop_jkt = JWKThumbprint(impl->dpop_jwk);
+  if (dpop == "always" && !dpop_listed)
+    throw OidcError("discovery", "dpop is always, and the provider does not advertise " + dpop_alg + " for DPoP proofs");
+  if (dpop != "never" && dpop_listed) {
+    try {
+      impl->dpop_key = dpop_signer ? std::move(dpop_signer)
+                                   : std::make_unique<sigalg::Signer>(sigalg::Signer::Generate(dpop_alg));
+    } catch (const sigalg::KeyError &e) {
+      throw OidcError("config", std::string("the DPoP key could not be generated: ") + e.what());
+    }
+    impl->dpop_alg = dpop_alg;
+    impl->dpop_jwk = Parse(impl->dpop_key->public_jwk_json());
+    impl->dpop_jkt = impl->dpop_key->thumbprint();
   }
 #ifdef IYA_OIDC_HAS_PEP
   try {
@@ -1395,6 +1583,51 @@ std::unique_ptr<RelyingParty> RelyingParty::Make(const std::string &resolved_jso
   impl->metadata = std::move(metadata);
   return std::unique_ptr<RelyingParty>(new RelyingParty(std::move(impl)));
 }
+
+std::string RelyingParty::ClientJwks() const {
+  std::string out = "{\"keys\":[";
+  bool first = true;
+  if (impl_->key) {
+    out += impl_->key->public_jwk_json(impl_->assertion_alg, impl_->assertion_kid, "sig");
+    first = false;
+  }
+  std::string enc = impl_->enc_keys.PublicJwks();  // {"keys":[...]}
+  std::string inner = enc.substr(9, enc.size() - 11);
+  if (!inner.empty()) out += (first ? "" : ",") + inner;
+  return out + "]}";
+}
+
+std::string GenerateSigningKey(const std::string &alg, const std::string &kid) {
+  if (!ContainsString(sigalg::signing_algorithms(), alg))
+    throw OidcError("config", "no signing key can be generated for " + alg + "; the algorithms are " +
+                                  JoinComma(sigalg::signing_algorithms()));
+  try {
+    J jwk = Parse(sigalg::Signer::Generate(alg).private_jwk_json(kid));
+    jwk.set("use", J::str("sig"));
+    if (Sprint(jwk.find("kty")) != "AKP") jwk.set("alg", J::str(alg));
+    return Stringify(jwk);
+  } catch (const sigalg::KeyError &e) {
+    throw OidcError("config", std::string("the signing key could not be generated: ") + e.what());
+  }
+}
+
+std::string GenerateEncryptionKey(const std::string &alg, const std::string &kid) {
+  try {
+    return jwe::GenerateKey(alg, kid);
+  } catch (const jwe::Error &e) {
+    throw OidcError("config", e.what());
+  }
+}
+
+std::string PublicSigningJwk(const std::string &private_key, const std::string &kid) {
+  std::string jwk_kid;
+  sigalg::Signer signer = LoadSigner(private_key, "the key", &jwk_kid);
+  return signer.public_jwk_json("", kid.empty() ? jwk_kid : kid, "sig");
+}
+
+const std::vector<std::string> &SigningAlgorithms() { return sigalg::signing_algorithms(); }
+const std::vector<std::string> &EncryptionAlgorithms() { return jwe::algorithms(); }
+std::vector<std::string> ContentEncryptions(bool allow_cbc) { return jwe::encryptions(allow_cbc); }
 
 std::unique_ptr<RelyingParty> RelyingParty::FromFile(const std::string &path) {
   std::string body;
@@ -1526,6 +1759,7 @@ Login RelyingParty::Complete(const std::map<std::string, std::string> &query, co
                                    {"code_verifier", txn.code_verifier}},
                                   {"grant_type", "code", "redirect_uri", "code_verifier"});
   if (tokens.id_token.empty()) throw OidcError("protocol", "the token response has no id_token");
+  tokens.id_token = impl_->Open(tokens.id_token, false);
   Checks extra;
   extra.has_nonce = true;
   extra.nonce = txn.nonce;
@@ -1554,6 +1788,7 @@ Login RelyingParty::Refresh(const std::string &refresh_token, const std::string 
     order.push_back("scope");
   }
   TokenResp tokens = impl_->Token(body, order);
+  if (!tokens.id_token.empty()) tokens.id_token = impl_->Open(tokens.id_token, false);
   J claims;
   bool have_claims = false;
   std::string id_token = tokens.id_token;
@@ -1625,8 +1860,11 @@ std::string RelyingParty::UserInfo(const std::string &access_token, const std::s
     Checks extra;
     extra.algorithms = impl_->algs;
     extra.relax_typ = true;
-    body = impl_->IdToken(Trim(answer.body), extra);
+    body = impl_->IdToken(impl_->Open(Trim(answer.body), true), extra);
   } else {
+    if (!impl_->userinfo_jwe.required_alg.empty())
+      throw OidcError("validation", "the UserInfo response is not encrypted, and this client registered " +
+                                        impl_->userinfo_jwe.required_alg + " for it");
     try {
       body = Parse(answer.body);
     } catch (const std::exception &) {
