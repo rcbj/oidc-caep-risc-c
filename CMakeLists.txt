@@ -27,7 +27,8 @@ option(IYA_OIDC_PEP "Build the embedded iya-sts PEP (fetches iya-pep-c at a pinn
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-find_package(OpenSSL REQUIRED)
+# 3.5: ML-DSA, SLH-DSA and the message signature API (src/sigalg.cpp).
+find_package(OpenSSL 3.5 REQUIRED)
 find_package(Threads REQUIRED)
 
 # The embedded PEP. The pin is that commit, not a branch. A failed clone fails
@@ -36,7 +37,7 @@ if(IYA_OIDC_PEP)
   include(FetchContent)
   FetchContent_Declare(iya_pep
     GIT_REPOSITORY https://github.com/rcbj/iya-pep-c.git
-    GIT_TAG 1d6a8a2875267c1f3df0e2bca970963ca261f9c6)
+    GIT_TAG 31cf567c38acb220a7768c2dda0df8b81fb196f7)
   set(IYA_PEP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
   FetchContent_MakeAvailable(iya_pep)
 endif()
@@ -48,7 +49,10 @@ add_library(iya_oidc
   src/crypto.cpp
   src/http.cpp
   src/json.cpp
+  src/jwe.cpp
   src/rp.cpp
+  src/sigalg.cpp
+  src/signer.cpp
   src/ssf.cpp
   src/util.cpp)
 if(IYA_OIDC_PEP)
@@ -156,6 +160,58 @@ foreach(name ${IYA_TRUST_TESTS})
   set_tests_properties(${name} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 180)
 endforeach()
 add_test(NAME CppSmoke COMMAND oidc_cpp_smoke)
+# The signature interop vectors (tests/vectors, made by iya-sts's signer) through the
+# SET receiver's check and the ID token validator's signature check.
+add_executable(oidc_sig_vectors tests/sig_vectors.cpp)
+target_include_directories(oidc_sig_vectors PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+target_compile_definitions(oidc_sig_vectors PRIVATE SIG_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors")
+target_link_libraries(oidc_sig_vectors PRIVATE iya_oidc OpenSSL::Crypto)
+set(IYA_SIG_VECTOR_TESTS
+  TestEveryValidJwsVectorVerifies
+  TestEveryInvalidJwsVectorIsRefused
+  TestHmacVectorsAreRefusedAsSecurityEventTokens
+  TestTheAlgorithmNamedEd25519Verifies
+  TestEveryListedAlgorithmHasAPassingVector
+  TestEdDSACurveComesFromTheKey
+  TestAnAkpKeyMustNameItsAlgorithm
+  TestEveryValidVectorVerifiesAsAnIdToken
+  TestEveryInvalidVectorIsRefusedAsAnIdToken
+  TestAClientSecretShorterThanTheHashIsRefused)
+foreach(name ${IYA_SIG_VECTOR_TESTS})
+  add_test(NAME ${name} COMMAND oidc_sig_vectors ${name})
+endforeach()
+# What the library signs (client assertions, DPoP proofs) and decrypts (JWE ID
+# Tokens and UserInfo): tests/vectors/outbound (made by iya-sts's encryption code)
+# and the relying party against the stub provider.
+add_executable(oidc_outbound tests/outbound.cpp tests/stub.cpp)
+target_include_directories(oidc_outbound PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+target_compile_definitions(oidc_outbound PRIVATE OUTBOUND_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors/outbound")
+target_link_libraries(oidc_outbound PRIVATE iya_oidc OpenSSL::Crypto Threads::Threads)
+set(IYA_OUTBOUND_TESTS
+  TestEveryJweVectorDecrypts
+  TestEveryWrongKeyVectorFailsWithTheOneError
+  TestNestedVectorInnerJwsVerifies
+  TestCbcNeedsTheOptIn
+  TestZipAndMalformedHeadersAreRefused
+  TestEveryDecryptedAlgorithmHasAPassingVector
+  TestGeneratedEncryptionKeysRoundTrip
+  TestEveryOfferedAlgorithmSignsAndVerifies
+  TestPemKeysAreClassifiedByWhatTheyAre
+  TestTheRelyingPartySignsWithEveryAlgorithm
+  TestTheAlgorithmOptionsAreChecked
+  TestAnEd25519ClientAssertionIsSigned
+  TestEncryptedIdTokenAndUserInfo
+  TestEncryptionOptionsAreChecked)
+foreach(name ${IYA_OUTBOUND_TESTS})
+  add_test(NAME ${name} COMMAND oidc_outbound ${name})
+  set_tests_properties(${name} PROPERTIES TIMEOUT 300)
+endforeach()
+# at_hash / c_hash / s_hash: one test per row of iya-sts's per-algorithm table.
+add_executable(oidc_hash_claims tests/hash_claims.cpp)
+target_link_libraries(oidc_hash_claims PRIVATE iya_oidc)
+foreach(alg RS256 PS256 ES256 HS256 ES256K RS384 PS384 ES384 HS384 RS512 PS512 ES512 HS512 EdDSA Ed25519 ML-DSA-44 ML-DSA-65 ML-DSA-87 SLH-DSA-SHA2-128s SLH-DSA-SHAKE-128s ML-DSA-44-ES256 ML-DSA-65-ES256 ML-DSA-65-ES384 ML-DSA-87-ES384 ML-DSA-44-Ed25519 ML-DSA-65-Ed25519 ML-DSA-87-Ed448 unknown-alg)
+  add_test(NAME HashClaim_${alg} COMMAND oidc_hash_claims ${alg})
+endforeach()
 # The concurrency suite (tests/concurrency_tests.cpp): threads released together,
 # many rounds, each case a few seconds. The demo case starts the demo binary.
 if(TARGET oidc_tests)

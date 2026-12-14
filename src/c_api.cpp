@@ -290,6 +290,44 @@ int iya_oidc_resolve_config(const char *json, const char *base_dir, char **out_j
   }
 }
 
+int iya_oidc_generate_signing_key(const char *alg, const char *kid, char **jwk_out, iya_oidc_error *err) {
+  try {
+    std::string jwk = iya::GenerateSigningKey(Str(alg), Str(kid));
+    if (jwk_out) *jwk_out = Dup(jwk);
+    return IYA_OIDC_OK;
+  } catch (const iya::OidcError &e) {
+    return FailOidc(err, e);
+  } catch (const std::exception &e) {
+    return FailOther(err, e);
+  }
+}
+
+int iya_oidc_generate_encryption_key(const char *alg, const char *kid, char **jwk_out, iya_oidc_error *err) {
+  try {
+    std::string jwk = iya::GenerateEncryptionKey(Str(alg), Str(kid));
+    if (jwk_out) *jwk_out = Dup(jwk);
+    return IYA_OIDC_OK;
+  } catch (const iya::OidcError &e) {
+    return FailOidc(err, e);
+  } catch (const std::exception &e) {
+    return FailOther(err, e);
+  }
+}
+
+int iya_oidc_client_jwks(const iya_oidc_rp *rp, char **jwks_out, iya_oidc_error *err) {
+  try {
+    auto *wrap = reinterpret_cast<const RpWrap *>(rp);
+    if (!wrap || !wrap->rp) throw iya::OidcError("config", "no relying party");
+    std::string jwks = wrap->rp->ClientJwks();
+    if (jwks_out) *jwks_out = Dup(jwks);
+    return IYA_OIDC_OK;
+  } catch (const iya::OidcError &e) {
+    return FailOidc(err, e);
+  } catch (const std::exception &e) {
+    return FailOther(err, e);
+  }
+}
+
 int iya_oidc_create(const char *config_json, iya_oidc_rp **out, iya_oidc_error *err) {
   try {
     auto rp = iya::RelyingParty::Create(config_json ? config_json : "");

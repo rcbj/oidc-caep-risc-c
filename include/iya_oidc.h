@@ -38,6 +38,13 @@ int iya_oidc_subject_of(const char *sub_json, const char *issuer, char *person, 
 
 int iya_oidc_resolve_config(const char *json, const char *base_dir, char **out_json, iya_oidc_error *err);
 
+/* A new private JWK (JSON) for registering this client: a signing key for
+   privateKey / dpopKey (alg: RS256 ... ML-DSA-87-Ed448), or an encryption key
+   for encryptionKeys (alg: RSA-OAEP-256, ECDH-ES*, ML-KEM-*, HPKE-*). kid may be
+   NULL. *jwk_out is freed with iya_oidc_string_free. */
+int iya_oidc_generate_signing_key(const char *alg, const char *kid, char **jwk_out, iya_oidc_error *err);
+int iya_oidc_generate_encryption_key(const char *alg, const char *kid, char **jwk_out, iya_oidc_error *err);
+
 typedef struct iya_oidc_rp iya_oidc_rp;
 typedef struct iya_oidc_txn iya_oidc_txn;
 typedef struct iya_oidc_login iya_oidc_login;
@@ -172,6 +179,9 @@ int iya_oidc_resource_request(iya_oidc_rp *rp, const char *method, const char *u
    unchanged, until iya_oidc_rp_free, and any thread may read it. */
 int iya_oidc_dpop(const iya_oidc_rp *rp);
 const char *iya_oidc_dpop_jkt(const iya_oidc_rp *rp);
+/* {"keys":[...]}: the public JWKs to register for this client (the
+   private_key_jwt key and every encryptionKeys key). Freed with iya_oidc_string_free. */
+int iya_oidc_client_jwks(const iya_oidc_rp *rp, char **jwks_out, iya_oidc_error *err);
 
 typedef struct iya_oidc_receiver iya_oidc_receiver;
 typedef void (*iya_oidc_on_end_fn)(const char **ids, size_t count, void *user);

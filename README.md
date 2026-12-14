@@ -99,7 +99,7 @@ Tokens stay in this process. Keep the transaction until the browser returns. A c
 
 ### DPoP (RFC 9449)
 
-`dpop` is `auto` (default), `always`, or `never`. `auto` uses DPoP when the provider lists `ES256` in `dpop_signing_alg_values_supported`; `always` fails at creation when it does not; `never` sends no proofs. The key is a P-256 key generated when the relying party is created and held in memory, or the PEM key `dpopKey` names (for an application that runs several processes). A proof goes on every request to the PAR and token endpoints (code, refresh and client-credentials grants), and on every resource request made with a DPoP-bound token (UserInfo, the SSF transmitter), with `ath`. `dpop_jkt` is sent on the authorization request (in the PAR body when PAR is used). A `use_dpop_nonce` answer (400 from the authorization server, 401 with `WWW-Authenticate: DPoP error="use_dpop_nonce"` from a resource server) is retried once with the nonce it gave, and the latest nonce per server origin goes on the next proof. When a proof was sent the `token_type` must be `DPoP`, and when none was it must be `Bearer`.
+`dpop` is `auto` (default), `always`, or `never`. The proof's algorithm is `dpopAlg`, else the `dpopKey`'s own, else `ES256`; any algorithm in [Signed by the library](docs/algorithms.md#signed-by-the-library) may be used, post-quantum included. `auto` uses DPoP when the provider lists that algorithm in `dpop_signing_alg_values_supported`; `always` fails at creation when it does not; `never` sends no proofs. The key is generated for that algorithm when the relying party is created and held in memory, or is the key `dpopKey` names (PEM or a private JWK, for an application that runs several processes). An Ed448 DPoP key is refused at creation: iya-sts refuses Ed448 DPoP proofs until [rcbj/iya-sts#2708](https://github.com/rcbj/iya-sts/issues/2708). A proof goes on every request to the PAR and token endpoints (code, refresh and client-credentials grants), and on every resource request made with a DPoP-bound token (UserInfo, the SSF transmitter), with `ath`. `dpop_jkt` is sent on the authorization request (in the PAR body when PAR is used). A `use_dpop_nonce` answer (400 from the authorization server, 401 with `WWW-Authenticate: DPoP error="use_dpop_nonce"` from a resource server) is retried once with the nonce it gave, and the latest nonce per server origin goes on the next proof. When a proof was sent the `token_type` must be `DPoP`, and when none was it must be `Bearer`.
 
 ```c
 int status = 0;
@@ -142,12 +142,18 @@ The accepted algorithms are `idTokenSigningAlgs` (default `["RS256"]`) narrowed 
 | `issuer` | Must match the issuer in that URL when both are set. |
 | `metadataFile` | Provider metadata already on disk. |
 | `metadata` | Provider metadata as an object, validated like discovered metadata. |
-| `privateKey` | PEM for `private_key_jwt`, as a literal, `env:NAME`, `file:path`, or a path. |
-| `privateKeyAlg` | Defaults to `RS256`. |
+| `privateKey` | The `private_key_jwt` key: a PEM private key (PKCS#8, or a traditional RSA / EC key) or a private JWK (a JSON object; composites only as a JWK), as a literal, `env:NAME`, `file:path`, or a path. See [Signed by the library](docs/algorithms.md#signed-by-the-library). |
+| `privateKeyAlg` | The client assertion's algorithm. Omitted: the key's own (`RS256` for an RSA key, `ES256`/`ES384`/`ES512`/`ES256K` by the EC curve, `EdDSA` for Ed25519 and Ed448, the `alg` of an `AKP` key). It must fit the key, and the provider must list it in `token_endpoint_auth_signing_alg_values_supported` when it publishes that list. |
+| `privateKeyKid` | The assertion header's `kid`. Omitted: the private JWK's `kid`, or none for a PEM key. |
 | `tlsCa` | The provider's TLS listener CA trust chain: PEM, inline, `file:`, `env:`, or a path (demo: `generated/idp-ca.pem`). Every certificate in it is a trust anchor, and the system roots are not added. A missing file or an empty env var omits the key, and the system roots are used. |
 | `par` | `auto` (default), `always`, or `never`. When the provider sets `require_pushed_authorization_requests`, `never` fails at creation and `auto` always pushes. `always` without a PAR endpoint fails at creation. |
 | `dpop` | `auto` (default), `always`, or `never`. |
-| `dpopKey` | Optional P-256 PEM private key for DPoP, as a literal, `env:NAME`, `file:path`, or a path. Generated in memory when omitted. |
+| `dpopKey` | Optional DPoP key: a PEM private key or a private JWK, as a literal, `env:NAME`, `file:path`, or a path. Generated in memory for `dpopAlg` when omitted. Ed448 is refused (rcbj/iya-sts#2708). |
+| `dpopAlg` | The DPoP proof algorithm. Omitted: the `dpopKey`'s own, else `ES256`. |
+| `encryptionKeys` | Private JWKs that JWE ID Tokens and UserInfo responses are decrypted with: a JWK Set, a list of JWKs, or a file (path, `file:` or `env:`) holding either. See [Encryption algorithms](docs/algorithms.md#encryption-algorithms). |
+| `idTokenEncryptedResponseAlg`, `idTokenEncryptedResponseEnc` | What the client registered as `id_token_encrypted_response_alg` / `_enc`. When set, an ID Token that is not a JWE of that `alg` (and `enc`; default `A256GCM`) is refused, a key of `encryptionKeys` must fit the `alg`, and the provider must list both when it publishes the lists. |
+| `userinfoEncryptedResponseAlg`, `userinfoEncryptedResponseEnc` | The same for `userinfo_encrypted_response_alg` / `_enc`. |
+| `allowCbcJwe` | `true` accepts `A128CBC-HS256`, `A192CBC-HS384` and `A256CBC-HS512` content encryption (iya-sts sends it only in development or with `crypto.allowCbcJwe`). Default `false`. |
 | `idTokenSigningAlgs` | Accepted ID token algorithms, a list. Defaults to `["RS256"]`. |
 | `idTokenSignedResponseAlg` | Pins the ID token algorithm when set. |
 | `requireIdTokenTypAndAtHash` | Defaults to `true`. `false` checks `typ` and `at_hash` only when present. |
@@ -162,13 +168,17 @@ The accepted algorithms are `idTokenSigningAlgs` (default `["RS256"]`) narrowed 
 
 The embedded PEP's C++ and C API (`docs/remote-pep.md`, *Decide*): `RelyingParty::Decide(login, PepAccess, userinfo)` and `DecideSession(session_id, PepAccess)` take action and resource properties and context and return a `PepDecision` with `obligations` and `advice`; in C, `iya_oidc_decide_access`, `iya_oidc_decide_session`, `iya_oidc_decision_free`, `iya_oidc_pep_status`, `iya_oidc_pep_built`, and `iya_oidc_receiver_options_init` / `iya_oidc_receiver_create` (TLS trust, `add_subjects`, `pep_of`).
 
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
+
 ## Tests
 
 ```bash
 docker build --target test .
 ```
 
-The `test` stage builds the library with the embedded PEP and runs `ctest` in Debian bookworm, then builds the same suite with ThreadSanitizer and runs it again (`tests/tsan.sh`; `tests/tsan.supp` suppresses nothing), then builds it with `-DIYA_OIDC_PEP=OFF` and runs the suite again (the PEP tests are replaced by `TestAPepSectionIsRefusedWithoutThePep`). GitHub Actions uses that command. The demo image does not run the suite. The tests build an in-process stub provider and a stub transmitter. They do not need a live iya-sts. `tests/trust.c` serves HTTPS from a four-certificate chain shaped like iya-sts's and checks that the whole `tlsCa` chain file is the trust store (the leaf alone or another root is refused), that a forged leaf followed by the real CA certificates is refused, that the host name is verified (right chain, wrong name refused; a DNS name and `127.0.0.1` via an IP SAN accepted), and that `scripts/trust_chain.py` writes the whole chain from `GET /tls/server-certificate` and from the handshake.
+The `test` stage builds the library with the embedded PEP and runs `ctest` in Debian trixie, then builds the same suite with ThreadSanitizer and runs it again (`tests/tsan.sh`; `tests/tsan.supp` suppresses nothing), then builds it with `-DIYA_OIDC_PEP=OFF` and runs the suite again (the PEP tests are replaced by `TestAPepSectionIsRefusedWithoutThePep`). GitHub Actions uses that command. The demo image does not run the suite. The tests build an in-process stub provider and a stub transmitter. They do not need a live iya-sts. `tests/trust.c` serves HTTPS from a four-certificate chain shaped like iya-sts's and checks that the whole `tlsCa` chain file is the trust store (the leaf alone or another root is refused), that a forged leaf followed by the real CA certificates is refused, that the host name is verified (right chain, wrong name refused; a DNS name and `127.0.0.1` via an IP SAN accepted), and that `scripts/trust_chain.py` writes the whole chain from `GET /tls/server-certificate` and from the handshake.
 
 The `concurrency_*` cases (`tests/concurrency_tests.cpp`) release their threads together and repeat for many rounds: twelve people signing in at once each keep their own session, claims and tokens, and one sign-out leaves the others signed in; a callback replayed on eight threads is accepted once; one refresh per session, different sessions in parallel; a sign-out during a refresh is not undone; one JWKS fetch for concurrent first sign-ins; the session store under concurrent put, get and remove; concurrent `Track` and `Untrack` of one person keep the stream's subjects right; a `session-revoked` ends only that person's sessions; `Stop` waits for a running callback; the C getters are stable across threads; and the demo, started as a process, serves eight browsers (cookie jars) at once, each seeing only its own session.
 

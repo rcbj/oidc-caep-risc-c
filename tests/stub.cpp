@@ -37,6 +37,8 @@
 
 #include "b64.hpp"
 #include "crypto.hpp"
+#include "jwe_seal.hpp"
+#include "sigalg.hpp"
 #include "http.hpp"
 #include "json.hpp"
 #include "util.hpp"
@@ -381,6 +383,7 @@ std::string Sha256B64(const std::string &value) {
 // What a DPoP proof (RFC 9449 section 4.3) said, as the stub servers check it.
 struct ProofCheck {
   bool ok = false;
+  std::string alg;
   std::string why;
   std::string jkt;
   std::string nonce;
@@ -422,26 +425,24 @@ ProofCheck CheckProof(const std::string &proof, const std::string &method, const
     out.why = "typ";
     return out;
   }
-  if (iya::Sprint(header.find("alg")) != "ES256") {
+  // Any asymmetric JWS algorithm (RFC 9449 section 4.3), the key from the header.
+  out.alg = iya::Sprint(header.find("alg"));
+  if (!iya::sigalg::jws_supported(out.alg) || out.alg == "Ed25519") {
     out.why = "alg";
     return out;
   }
   const iya::J *jwk = header.find("jwk");
-  if (!jwk || jwk->type != iya::JType::Object || jwk->has("d")) {
-    out.why = "jwk";
-    return out;
-  }
-  EVP_PKEY *key = nullptr;
-  try {
-    key = iya::PublicKeyFromJWK(*jwk);
-  } catch (const std::exception &) {
+  if (!jwk || jwk->type != iya::JType::Object || jwk->has("d") || jwk->has("priv")) {
     out.why = "jwk";
     return out;
   }
   std::string input = parts[0] + "." + parts[1];
-  bool good = iya::VerifySignature(key, "ES256", reinterpret_cast<const uint8_t *>(input.data()), input.size(),
-                                   sig.data(), sig.size());
-  EVP_PKEY_free(key);
+  bool good = false;
+  try {
+    good = iya::sigalg::verify_jws(out.alg, iya::SigalgJwk(*jwk), input, sig.data(), sig.size());
+  } catch (const std::exception &) {
+    good = false;
+  }
   if (!good) {
     out.why = "signature";
     return out;
@@ -474,9 +475,13 @@ ProofCheck CheckProof(const std::string &proof, const std::string &method, const
     return out;
   }
   // RFC 7638, written out here rather than taken from the library under test.
-  std::string members = "{\"crv\":\"" + iya::Sprint(jwk->find("crv")) + "\",\"kty\":\"" +
-                        iya::Sprint(jwk->find("kty")) + "\",\"x\":\"" + iya::Sprint(jwk->find("x")) +
-                        "\",\"y\":\"" + iya::Sprint(jwk->find("y")) + "\"}";
+  std::string kty = iya::Sprint(jwk->find("kty"));
+  auto m = [&](const char *name) { return std::string("\"") + name + "\":\"" + iya::Sprint(jwk->find(name)) + "\""; };
+  std::string members;
+  if (kty == "EC") members = "{" + m("crv") + "," + m("kty") + "," + m("x") + "," + m("y") + "}";
+  else if (kty == "OKP") members = "{" + m("crv") + "," + m("kty") + "," + m("x") + "}";
+  else if (kty == "RSA") members = "{" + m("e") + "," + m("kty") + "," + m("n") + "}";
+  else members = "{" + m("alg") + "," + m("kty") + "," + m("pub") + "}";
   out.jkt = Sha256B64(members);
   out.ok = true;
   return out;
@@ -535,6 +540,16 @@ struct Provider {
   bool distinct_users = false;
   int next_user = 0;
   iya::J algs_override;
+  // dpop_signing_alg_values_supported / token_endpoint_auth_signing_alg_values_supported
+  // when set; the client's registered public keys (any algorithm) when set.
+  iya::J dpop_algs_override;
+  iya::J assertion_algs;
+  iya::J client_jwks;
+  // JWE to the client: "" none; else RSA-OAEP-256 or ML-KEM-768 with A256GCM.
+  std::string id_token_enc_alg;
+  std::string userinfo_enc_alg;
+  iya::J enc_recipient;
+  bool unsigned_inner = false;
   std::map<std::string, std::string> notes;
   std::map<std::string, std::string> bound;
   std::map<std::string, Row> codes;
@@ -592,6 +607,22 @@ struct Provider {
       dpop_algs.a.push_back(iya::J::str("RS256"));
       doc.set("dpop_signing_alg_values_supported", dpop_algs);
     }
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      if (dpop_algs_override.type == iya::JType::Array) doc.set("dpop_signing_alg_values_supported", dpop_algs_override);
+      if (assertion_algs.type == iya::JType::Array)
+        doc.set("token_endpoint_auth_signing_alg_values_supported", assertion_algs);
+      if (!id_token_enc_alg.empty() || !userinfo_enc_alg.empty()) {
+        iya::J algs_enc = iya::J::arr();
+        for (const char *a : {"RSA-OAEP-256", "ML-KEM-768", "HPKE-10-KE"}) algs_enc.a.push_back(iya::J::str(a));
+        iya::J encs = iya::J::arr();
+        encs.a.push_back(iya::J::str("A256GCM"));
+        doc.set("id_token_encryption_alg_values_supported", algs_enc);
+        doc.set("id_token_encryption_enc_values_supported", encs);
+        doc.set("userinfo_encryption_alg_values_supported", algs_enc);
+        doc.set("userinfo_encryption_enc_values_supported", encs);
+      }
+    }
     return doc;
   }
 
@@ -609,7 +640,39 @@ struct Provider {
     auto form = Form(req.body);
     if (!form["client_secret"].empty()) return form["client_id"] == kClient && form["client_secret"] == kSecret;
     if (form["client_assertion"].empty()) return false;
-    return VerifyAssertion(form["client_assertion"], client_key, server.url);
+    iya::J registered;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      registered = client_jwks;
+    }
+    if (registered.type != iya::JType::Array) return VerifyAssertion(form["client_assertion"], client_key, server.url);
+    Note("token.assertion", form["client_assertion"]);
+    // Any asymmetric algorithm, with a registered key (the kid, when sent, picks it).
+    std::string assertion = form["client_assertion"];
+    size_t a = assertion.find('.');
+    size_t b = a == std::string::npos ? a : assertion.find('.', a + 1);
+    if (b == std::string::npos) return false;
+    try {
+      auto hb = iya::B64URLDecode(assertion.substr(0, a), "header");
+      auto pb = iya::B64URLDecode(assertion.substr(a + 1, b - a - 1), "payload");
+      auto sig = iya::B64URLDecode(assertion.substr(b + 1), "signature");
+      iya::J header = iya::Parse(std::string(hb.begin(), hb.end()));
+      iya::J payload = iya::Parse(std::string(pb.begin(), pb.end()));
+      std::string alg = iya::Sprint(header.find("alg"));
+      std::string kid = iya::Sprint(header.find("kid"));
+      Note("token.assertion.alg", alg);
+      Note("token.assertion.kid", kid);
+      if (iya::Sprint(payload.find("iss")) != kClient || iya::Sprint(payload.find("sub")) != kClient ||
+          iya::Sprint(payload.find("aud")) != server.url)
+        return false;
+      for (const iya::J &key : registered.a) {
+        iya::sigalg::Jwk jwk = iya::SigalgJwk(key);
+        if (!iya::sigalg::jwk_applies(alg, kid, jwk)) continue;
+        if (iya::sigalg::verify_jws(alg, jwk, assertion.substr(0, b), sig.data(), sig.size())) return true;
+      }
+    } catch (const std::exception &) {
+    }
+    return false;
   }
 
   void Note(const std::string &name, const std::string &value) {
@@ -656,8 +719,27 @@ struct Provider {
     }
     Note(where + ".proof", "valid");
     Note(where + ".jkt", check.jkt);
+    Note("proof.raw", proof);
+    Note("proof.alg", check.alg);
     if (!check.nonce.empty()) Note(where + ".nonce", check.nonce);
     return true;
+  }
+
+  // The ID token or UserInfo JWT encrypted as the test asked (signed, then
+  // encrypted, cty JWT); unsigned_inner encrypts the bare claims instead.
+  std::string Encrypt(const std::string &signed_token, const iya::J &claims, bool userinfo) {
+    std::string alg;
+    iya::J recipient;
+    bool bare = false;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      alg = userinfo ? userinfo_enc_alg : id_token_enc_alg;
+      recipient = enc_recipient;
+      bare = unsigned_inner;
+    }
+    if (alg.empty()) return signed_token;
+    if (bare) return jwe_seal::Seal(alg, recipient, iya::Stringify(claims), "");
+    return jwe_seal::Seal(alg, recipient, signed_token, "JWT");
   }
 
   iya::J TokenFor(const Row &row) {
@@ -711,6 +793,7 @@ struct Provider {
     header.set("kid", iya::J::str("op"));
     if (!(omitted & 1)) header.set("typ", iya::J::str("JWT"));
     std::string token = SignRS256(sign_key, header, payload, flip);
+    token = Encrypt(token, payload, false);
     {
       std::lock_guard<std::mutex> lock(mu);
       refresh[refresh_token] = row;
@@ -772,6 +855,21 @@ struct Provider {
         iya::J err = iya::J::obj();
         err.set("error", iya::J::str("invalid_token"));
         RespondJSON(fd, 401, err);
+        return;
+      }
+      std::string ui_alg;
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        ui_alg = userinfo_enc_alg;
+      }
+      if (!ui_alg.empty()) {
+        // A signed, then encrypted UserInfo response (OpenID Connect Core 5.3.2).
+        iya::J body = iya::Parse(claims);
+        body.erase("nonce");
+        iya::J header = iya::J::obj();
+        header.set("alg", iya::J::str("RS256"));
+        header.set("kid", iya::J::str("op"));
+        Respond(fd, 200, Encrypt(SignRS256(sign_key, header, body, false), body, true), "application/jwt", "");
         return;
       }
       Respond(fd, 200, claims, "application/json", "");
@@ -1354,6 +1452,38 @@ void iya_test_provider_revoke_refresh(iya_test_provider *provider) {
   auto *p = reinterpret_cast<Provider *>(provider);
   std::lock_guard<std::mutex> lock(p->mu);
   p->refresh.clear();
+}
+
+void iya_test_provider_set_dpop_algs(iya_test_provider *provider, const char *json_array) {
+  auto *p = reinterpret_cast<Provider *>(provider);
+  std::lock_guard<std::mutex> lock(p->mu);
+  p->dpop_algs_override = json_array ? iya::Parse(json_array) : iya::J();
+}
+
+void iya_test_provider_set_assertion_algs(iya_test_provider *provider, const char *json_array) {
+  auto *p = reinterpret_cast<Provider *>(provider);
+  std::lock_guard<std::mutex> lock(p->mu);
+  p->assertion_algs = json_array ? iya::Parse(json_array) : iya::J();
+}
+
+void iya_test_provider_set_client_jwks(iya_test_provider *provider, const char *jwks_json) {
+  auto *p = reinterpret_cast<Provider *>(provider);
+  std::lock_guard<std::mutex> lock(p->mu);
+  p->client_jwks = iya::J();
+  if (jwks_json) {
+    iya::J doc = iya::Parse(jwks_json);
+    if (const iya::J *keys = doc.find("keys")) p->client_jwks = *keys;
+  }
+}
+
+void iya_test_provider_set_encryption(iya_test_provider *provider, const char *id_token_alg, const char *userinfo_alg,
+                                      const char *recipient_jwk_json, int unsigned_inner) {
+  auto *p = reinterpret_cast<Provider *>(provider);
+  std::lock_guard<std::mutex> lock(p->mu);
+  p->id_token_enc_alg = id_token_alg ? id_token_alg : "";
+  p->userinfo_enc_alg = userinfo_alg ? userinfo_alg : "";
+  p->enc_recipient = recipient_jwk_json ? iya::Parse(recipient_jwk_json) : iya::J();
+  p->unsigned_inner = unsigned_inner != 0;
 }
 
 const char *iya_test_provider_note(iya_test_provider *provider, const char *name) {

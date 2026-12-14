@@ -38,6 +38,15 @@ void iya_test_provider_set_iat_offset(iya_test_provider *provider, long long off
 void iya_test_provider_set_expires_in(iya_test_provider *provider, int seconds);
 void iya_test_provider_set_algs(iya_test_provider *provider, const char *json_array);
 void iya_test_provider_revoke_refresh(iya_test_provider *provider);
+/* json_array NULL: back to the mode set_dpop chose / no list. */
+void iya_test_provider_set_dpop_algs(iya_test_provider *provider, const char *json_array);
+void iya_test_provider_set_assertion_algs(iya_test_provider *provider, const char *json_array);
+/* The client's registered public keys: assertions in any algorithm verify against them. */
+void iya_test_provider_set_client_jwks(iya_test_provider *provider, const char *jwks_json);
+/* ID tokens and/or UserInfo (alg "" or NULL: not encrypted) encrypted to recipient_jwk_json
+   (RSA-OAEP-256 or ML-KEM-768, A256GCM); unsigned_inner encrypts bare claims. */
+void iya_test_provider_set_encryption(iya_test_provider *provider, const char *id_token_alg, const char *userinfo_alg,
+                                      const char *recipient_jwk_json, int unsigned_inner);
 const char *iya_test_provider_note(iya_test_provider *provider, const char *name);
 char *iya_test_provider_metadata(iya_test_provider *provider);
 

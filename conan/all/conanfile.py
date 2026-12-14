@@ -36,7 +36,7 @@ class IyaOidcCaepRiscConan(ConanFile):
         cmake_layout(self, src_folder="src")
 
     def requirements(self):
-        self.requires("openssl/[>=3 <4]")
+        self.requires("openssl/[>=3.5 <4]")
 
     def validate(self):
         check_min_cppstd(self, 17)
