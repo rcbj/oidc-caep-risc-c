@@ -845,10 +845,10 @@ int DemoServesUsersConcurrently(const char *demo) {
   }
   if (!rc) {
     // Browser 1 signs in again: its first session ends; its jar holds the new one.
-    std::string old_cookie = browsers[1].jar["oidc_session"];
+    std::string old_cookie = browsers[1].jar["oidc_caep_risc_c_sid"];
     std::string err = browsers[1].SignIn();
     if (!err.empty()) rc = Fail("second sign-in: " + err);
-    Browser stale{origin, {{"oidc_session", old_cookie}}};
+    Browser stale{origin, {{"oidc_caep_risc_c_sid", old_cookie}}};
     if (!rc && !stale.Who().empty()) rc = Fail("the first session of a browser that signed in again is still live");
     if (!rc) person[1] = browsers[1].Who();
   }
