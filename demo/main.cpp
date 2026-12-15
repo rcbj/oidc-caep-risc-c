@@ -55,8 +55,8 @@ void Shutdown();
 
 namespace {
 
-const char *kSession = "oidc_session";
-const char *kTxn = "oidc_txn";
+const char *kSession = "oidc_caep_risc_c_sid";
+const char *kTxn = "oidc_caep_risc_c_txn";
 
 struct Session {
   iya::Login login;

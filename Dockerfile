@@ -16,6 +16,8 @@ COPY src src
 COPY tests tests
 COPY scripts scripts
 COPY demo/main.cpp demo/main.cpp
+# The install script's own tests (scripts/test_*.py), with the HTTP layer stubbed.
+RUN python3 -B -m unittest discover -s scripts -p 'test_*.py'
 # With the embedded PEP (IYA_OIDC_PEP=ON, the default): every PEP test runs.
 RUN cmake -S . -B /tmp/build -DCMAKE_BUILD_TYPE=Release -DIYA_OIDC_PEP=ON && cmake --build /tmp/build && ctest --test-dir /tmp/build --output-on-failure
 # The same suite (with the PEP and the concurrency_* cases) under ThreadSanitizer.
