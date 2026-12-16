@@ -215,7 +215,7 @@ The demo image build copies `demo/` after compiling, and `.dockerignore` admits 
 | `src` | The only implementation. JSON, HTTP/1.1, and OpenSSL. |
 | `tests` | C tests of the relying party and Shared Signals cases, plus one C++ smoke test. Both link `iya_oidc`. |
 | `demo` | `demo/main.cpp` and `demo/public/`. Config is `demo/oidc.json`. |
-| `scripts/configure_iya_sts.py` | Registers the confidential client on iya-sts and writes the listener CA trust chain where `tlsCa` names it. Loopback redirects follow the running container's `PORT`, then the shell `PORT`. |
+| `scripts/configure_iya_sts.py` | Registers the confidential client on iya-sts and writes the listener CA trust chain where `tlsCa` names it. Loopback redirects follow the running container's `PORT`, then the shell `PORT`. Each `/admin-api` operation the index (`GET /admin-api`) marks for a transaction (`roles/add-member`, `users/set-password`) is sent with an `Iya-Transaction-ID`, created just before with the script's own token and used once, so the script runs against a product-mode iya-sts (`transactions.enforce` on). An iya-sts that cannot create one for a program (before rcbj/iya-sts#2761) gets the call without it; if that call is then refused with `transaction_required`, the script stops and says to run a newer iya-sts or set the realm's `transactions.enforce` to `warn`. The identifier is never printed. |
 | `scripts/trust_chain.py` | Fetches and saves that chain. |
 | `scripts/live_iya_sts.py` | The live sign-in against a fresh iya-sts. |
 | `Dockerfile`, `docker-compose.yml` | The demo image. Compose uses host networking. |
