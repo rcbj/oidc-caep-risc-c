@@ -188,6 +188,7 @@ void Respond(int fd, int status, const std::string &body, const std::string &typ
   else if (status == 400) reason = "Bad Request";
   else if (status == 401) reason = "Unauthorized";
   else if (status == 404) reason = "Not Found";
+  else if (status == 431) reason = "Request Header Fields Too Large";
   std::string msg = "HTTP/1.1 " + std::to_string(status) + " " + reason + "\r\n";
   if (!type.empty()) msg += "Content-Type: " + type + "\r\n";
   msg += "Content-Length: " + std::to_string(body.size()) + "\r\n";
@@ -536,6 +537,10 @@ struct Provider {
   std::string force_type;
   long long iat_offset = 0;
   int expires_in = 300;
+  // Pads access tokens with filler to this many characters (0: not padded).
+  size_t access_token_length = 0;
+  // When not 0, UserInfo reads the request and answers this status.
+  int userinfo_status = 0;
   // Each authorization signs in a new person (user-d1, user-d2, ...).
   bool distinct_users = false;
   int next_user = 0;
@@ -767,6 +772,7 @@ struct Provider {
       omitted = omit;
       acr_claim = acr;
       lifetime = expires_in;
+      if (access_token.size() < access_token_length) access_token.resize(access_token_length, 'x');
       aud = kClient;
       corrupt = false;
       bad_at_hash = false;
@@ -827,6 +833,20 @@ struct Provider {
       std::string header = req.header("Authorization");
       std::string token = header;
       std::string scheme;
+      Count("userinfo.calls");
+      Note("userinfo.authorization", header);
+      Note("userinfo.dpop", req.header("DPoP"));
+      int refuse = 0;
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        refuse = userinfo_status;
+      }
+      if (refuse) {
+        iya::J err = iya::J::obj();
+        err.set("error", iya::J::str("refused"));
+        RespondJSON(fd, refuse, err);
+        return;
+      }
       if (Lower(token).rfind("bearer ", 0) == 0) {
         scheme = "Bearer";
         token = token.substr(7);
@@ -1440,6 +1460,18 @@ void iya_test_provider_set_expires_in(iya_test_provider *provider, int seconds) 
   auto *p = reinterpret_cast<Provider *>(provider);
   std::lock_guard<std::mutex> lock(p->mu);
   p->expires_in = seconds;
+}
+
+void iya_test_provider_set_access_token_length(iya_test_provider *provider, size_t length) {
+  auto *p = reinterpret_cast<Provider *>(provider);
+  std::lock_guard<std::mutex> lock(p->mu);
+  p->access_token_length = length;
+}
+
+void iya_test_provider_set_userinfo_status(iya_test_provider *provider, int status) {
+  auto *p = reinterpret_cast<Provider *>(provider);
+  std::lock_guard<std::mutex> lock(p->mu);
+  p->userinfo_status = status;
 }
 
 void iya_test_provider_set_algs(iya_test_provider *provider, const char *json_array) {

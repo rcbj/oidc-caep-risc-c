@@ -149,7 +149,7 @@ The accepted algorithms are `idTokenSigningAlgs` (default `["RS256"]`) narrowed 
 | `par` | `auto` (default), `always`, or `never`. When the provider sets `require_pushed_authorization_requests`, `never` fails at creation and `auto` always pushes. `always` without a PAR endpoint fails at creation. |
 | `dpop` | `auto` (default), `always`, or `never`. |
 | `dpopKey` | Optional DPoP key: a PEM private key or a private JWK, as a literal, `env:NAME`, `file:path`, or a path. Generated in memory for `dpopAlg` when omitted. Ed448 is refused (rcbj/iya-sts#2708). |
-| `dpopAlg` | The DPoP proof algorithm. Omitted: the `dpopKey`'s own, else `ES256`. |
+| `dpopAlg` | The DPoP proof algorithm. Omitted: the `dpopKey`'s own, else `ES256`. Post-quantum proofs make large headers: see [Request size](docs/algorithms.md#request-size-with-post-quantum-dpop). |
 | `encryptionKeys` | Private JWKs that JWE ID Tokens and UserInfo responses are decrypted with: a JWK Set, a list of JWKs, or a file (path, `file:` or `env:`) holding either. See [Encryption algorithms](docs/algorithms.md#encryption-algorithms). |
 | `idTokenEncryptedResponseAlg`, `idTokenEncryptedResponseEnc` | What the client registered as `id_token_encrypted_response_alg` / `_enc`. When set, an ID Token that is not a JWE of that `alg` (and `enc`; default `A256GCM`) is refused, a key of `encryptionKeys` must fit the `alg`, and the provider must list both when it publishes the lists. |
 | `userinfoEncryptedResponseAlg`, `userinfoEncryptedResponseEnc` | The same for `userinfo_encrypted_response_alg` / `_enc`. |
