@@ -897,6 +897,76 @@ int TestDPoPProofsOnEveryRequest(void) {
   return 0;
 }
 
+/* The length of a real access token iya-sts signs with ML-DSA-87. The stub's token is filler
+   of that length. */
+#define ML_DSA_87_TOKEN_LENGTH 7000
+
+/* A relying party with an ML-DSA-87 DPoP key, signed in with an access token of that length:
+   about 18 KB of headers (rcbj/iya-sts#3238). */
+static int large_sign_in(iya_test_provider *stub, iya_oidc_rp **rp, iya_oidc_login **login, iya_oidc_error *err) {
+  iya_test_provider_set_dpop(stub, 1);
+  iya_test_provider_set_dpop_algs(stub, "[\"ML-DSA-87\"]");
+  iya_test_provider_set_access_token_length(stub, ML_DSA_87_TOKEN_LENGTH);
+  *rp = rp_from(stub, "{\"dpop\":\"always\",\"dpopAlg\":\"ML-DSA-87\"}", err);
+  if (!*rp) return failed(err->message);
+  if (sign_in_with(*rp, NULL, NULL, login, NULL, err) != IYA_OIDC_OK) return failed(err->message);
+  if (strlen(iya_oidc_login_access_token(*login)) != ML_DSA_87_TOKEN_LENGTH) return failed("the access token's length");
+  return 0;
+}
+
+int TestMLDSA87RequestOver16KBIsSentWhole(void) {
+  iya_test_provider *stub = iya_test_provider_start();
+  iya_oidc_rp *rp = NULL;
+  iya_oidc_login *login = NULL;
+  iya_oidc_error err;
+  if (large_sign_in(stub, &rp, &login, &err) != 0) return 1;
+  char *sub = NULL;
+  if (iya_oidc_userinfo(rp, iya_oidc_login_access_token(login), "user-1", &sub, &err) != IYA_OIDC_OK)
+    return failed(err.message);
+  if (!sub || strcmp(sub, "user-1") != 0) return failed("userinfo sub");
+  iya_oidc_string_free(sub);
+  if (strcmp(iya_test_provider_note(stub, "userinfo.calls"), "1") != 0) return failed("one UserInfo request");
+  /* The stub verified the proof: its signature, which covers all of it, its key and its ath. */
+  if (strcmp(iya_test_provider_note(stub, "userinfo.proof"), "valid") != 0)
+    return failed(iya_test_provider_note(stub, "userinfo.proof"));
+  const char *authorization = iya_test_provider_note(stub, "userinfo.authorization");
+  size_t size = strlen(authorization);
+  if (strncmp(authorization, "DPoP ", 5) != 0 || strcmp(authorization + 5, iya_oidc_login_access_token(login)) != 0)
+    return failed("the Authorization header did not arrive whole");
+  const char *proof = iya_test_provider_note(stub, "userinfo.dpop");
+  size += strlen(proof);
+  /* An ML-DSA-87 signature is 4627 octets: 6170 characters of base64url. */
+  const char *signature = strrchr(proof, '.');
+  if (!signature || strlen(signature + 1) != 6170) return failed("the proof's signature length");
+  printf("Authorization and DPoP headers: %zu characters\n", size);
+  if (size <= 16384) return failed("the two headers are not over 16384 characters");
+  iya_oidc_login_free(login);
+  iya_oidc_rp_free(rp);
+  iya_test_provider_free(stub);
+  return 0;
+}
+
+int TestA431ToALargeRequestNamesTheStatus(void) {
+  iya_test_provider *stub = iya_test_provider_start();
+  iya_oidc_rp *rp = NULL;
+  iya_oidc_login *login = NULL;
+  iya_oidc_error err;
+  if (large_sign_in(stub, &rp, &login, &err) != 0) return 1;
+  iya_test_provider_set_userinfo_status(stub, 431);
+  char *sub = NULL;
+  memset(&err, 0, sizeof err);
+  if (expect_refused(iya_oidc_userinfo(rp, iya_oidc_login_access_token(login), "user-1", &sub, &err), &err,
+                     "userinfo answered 431"))
+    return 1;
+  if (err.code != IYA_OIDC_ERR_PROTOCOL || sub) return failed("a protocol error and no subject");
+  /* Asked once: the refusal is not retried. */
+  if (strcmp(iya_test_provider_note(stub, "userinfo.calls"), "1") != 0) return failed("one UserInfo request");
+  iya_oidc_login_free(login);
+  iya_oidc_rp_free(rp);
+  iya_test_provider_free(stub);
+  return 0;
+}
+
 static char *p256_pem(void) {
   EVP_PKEY *key = EVP_EC_gen("P-256");
   BIO *bio = BIO_new(BIO_s_mem());

@@ -22,6 +22,8 @@ int TestOidcErrorIsExported(void);
 int TestDPoPProofsOnEveryRequest(void);
 int TestDPoPModes(void);
 int TestDPoPNonceAndTransmitterCalls(void);
+int TestMLDSA87RequestOver16KBIsSentWhole(void);
+int TestA431ToALargeRequestNamesTheStatus(void);
 int TestTokenTypeMustMatchTheProof(void);
 int TestAcrIsEnforced(void);
 int TestPARRequiredByTheProvider(void);
@@ -52,6 +54,8 @@ int main(int argc, char **argv) {
       {"TestDPoPProofsOnEveryRequest", TestDPoPProofsOnEveryRequest},
       {"TestDPoPModes", TestDPoPModes},
       {"TestDPoPNonceAndTransmitterCalls", TestDPoPNonceAndTransmitterCalls},
+      {"TestMLDSA87RequestOver16KBIsSentWhole", TestMLDSA87RequestOver16KBIsSentWhole},
+      {"TestA431ToALargeRequestNamesTheStatus", TestA431ToALargeRequestNamesTheStatus},
       {"TestTokenTypeMustMatchTheProof", TestTokenTypeMustMatchTheProof},
       {"TestAcrIsEnforced", TestAcrIsEnforced},
       {"TestPARRequiredByTheProvider", TestPARRequiredByTheProvider},

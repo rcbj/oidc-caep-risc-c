@@ -137,6 +137,8 @@ set(IYA_TESTS
   TestDPoPProofsOnEveryRequest
   TestDPoPModes
   TestDPoPNonceAndTransmitterCalls
+  TestMLDSA87RequestOver16KBIsSentWhole
+  TestA431ToALargeRequestNamesTheStatus
   TestTokenTypeMustMatchTheProof
   TestAcrIsEnforced
   TestPARRequiredByTheProvider

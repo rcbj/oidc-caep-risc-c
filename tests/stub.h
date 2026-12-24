@@ -36,6 +36,10 @@ void iya_test_provider_set_acr(iya_test_provider *provider, const char *acr);
 void iya_test_provider_set_token_type(iya_test_provider *provider, const char *type);
 void iya_test_provider_set_iat_offset(iya_test_provider *provider, long long offset);
 void iya_test_provider_set_expires_in(iya_test_provider *provider, int seconds);
+/* Pads access tokens with filler to this many characters, the size of a real post-quantum JWT. */
+void iya_test_provider_set_access_token_length(iya_test_provider *provider, size_t length);
+/* UserInfo reads the request and answers this status, as a server that refuses it does. 0: off. */
+void iya_test_provider_set_userinfo_status(iya_test_provider *provider, int status);
 void iya_test_provider_set_algs(iya_test_provider *provider, const char *json_array);
 void iya_test_provider_revoke_refresh(iya_test_provider *provider);
 /* json_array NULL: back to the mode set_dpop chose / no list. */
