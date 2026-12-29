@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "jwe.hpp"
+#include "json_names.hpp"
 
 #include "crypto_table.hpp"
 #include "jose_std.hpp"
@@ -908,6 +909,8 @@ Decrypted Decrypt(const std::string& compact, const KeySet& keys, const Options&
     throw Error("the JWE protected header is not JSON");
   }
   if (header.type != JType::Object) throw Error("the JWE protected header is not a JSON object");
+  if (json_names::has_duplicate(std::string(header_raw.begin(), header_raw.end())))
+    throw Error("the JWE protected header names a member twice");
   Decrypted out;
   out.alg = text_of(header, "alg");
   out.enc = text_of(header, "enc");

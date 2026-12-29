@@ -15,6 +15,7 @@
 #include <utility>
 
 #include "b64.hpp"
+#include "json_names.hpp"
 #include "crypto.hpp"
 #include "crypto_table.hpp"
 #include "jose_std.hpp"
@@ -687,6 +688,8 @@ J DecodePart(const std::string &token, int index) {
   }
   if (parsed.type != JType::Object)
     throw OidcError("signature", "the ID token is not a compact JWS: not a JSON object");
+  if (json_names::has_duplicate(std::string(raw.begin(), raw.end())))
+    throw OidcError("signature", "the ID token is not a compact JWS: a member name appears twice");
   return parsed;
 }
 
