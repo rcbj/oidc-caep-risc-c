@@ -2086,6 +2086,11 @@ void RelyingParty::RemoveSession(const std::string &session_id) {
 
 void RelyingParty::SetSessionStore(std::shared_ptr<SessionStore> store) { impl_->cache.SetStore(std::move(store)); }
 
+void RelyingParty::PutSession(const std::string &session_id, const SessionTokens &tokens) {
+  if (session_id.empty()) throw OidcError("validation", "a session identifier is required");
+  impl_->cache.Insert(impl_->cache.Slot(session_id), tokens);
+}
+
 void RelyingParty::SetCacheKeyProvider(std::shared_ptr<CacheKeyProvider> keys) {
   impl_->cache.SetKeys(std::move(keys));
 }

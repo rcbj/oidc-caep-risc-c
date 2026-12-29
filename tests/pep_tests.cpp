@@ -894,9 +894,11 @@ const iya::J *Path(const iya::J &doc, const char *a, const char *b) {
 
 // One session in a C session store, for iya_oidc_decide_session.
 std::string g_c_session;
+std::string g_c_key;
 
 int CGet(void *, const char *id, char **out) {
-  if (std::string(id) != "c-session" || g_c_session.empty()) return 0;
+  // The store is keyed by iya_oidc_session_store_key, never the id.
+  if (std::string(id) != g_c_key || g_c_session.empty()) return 0;
   *out = static_cast<char *>(std::malloc(g_c_session.size() + 1));
   std::memcpy(*out, g_c_session.c_str(), g_c_session.size() + 1);
   return 1;
@@ -965,8 +967,8 @@ void TestObligationsAdviceAndAccess(const std::string &pep_key) {
   tokens.subject = "person-1";
   tokens.claims_json = "{\"sub\":\"person-1\",\"preferred_username\":\"bob\"}";
   tokens.access_token = "at";
-  store->Put("s-1", tokens);
   rp->SetSessionStore(store);
+  rp->PutSession("s-1", tokens);
   size_t before = pdp.Asked();
   iya::PepDecision gone = rp->DecideSession("s-unknown", access);
   ExpectEq(gone.kind, "deny", "unknown session is a deny");
@@ -977,7 +979,7 @@ void TestObligationsAdviceAndAccess(const std::string &pep_key) {
   ExpectEq(kept.kind, "permit", "cached session asked");
   Expect(kept.obligations.size() == 1, "session decision carries the obligation");
   ExpectEq(Field(*iya::Parse(pdp.Last()).find("subject"), "id"), "bob", "session subject from preferred_username");
-  store->Remove("s-1");
+  store->Remove(rp->SessionStoreKey("s-1"));
   before = pdp.Asked();
   ExpectEq(rp->DecideSession("s-1", access).kind, "deny", "an ended session is a deny");
   Expect(pdp.Asked() == before, "an ended session is not asked about");
@@ -998,6 +1000,9 @@ void TestObligationsAdviceAndAccess(const std::string &pep_key) {
   g_c_session = "{\"subject\":\"person-1\",\"claims_json\":\"{\\\"sub\\\":\\\"person-1\\\",\\\"username\\\":\\\"carol\\\"}\"}";
   iya_oidc_session_store c_store{nullptr, CGet, CPut, CRemove};
   Expect(iya_oidc_set_session_store(handle, &c_store, &err) == IYA_OIDC_OK, "c session store");
+  char *c_key = iya_oidc_session_store_key(handle, "c-session");
+  g_c_key = c_key ? c_key : "";
+  iya_oidc_string_free(c_key);
   iya_oidc_access c_access{"read", "order", "42", "{\"method\":\"GET\"}", nullptr, "{\"ip\":\"10.0.0.2\"}"};
   iya_oidc_decision out{};
   pdp.Queue(kPermitWithObligations);

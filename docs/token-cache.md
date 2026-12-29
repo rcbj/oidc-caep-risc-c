@@ -57,7 +57,7 @@ From code: `iya::StaticCacheKeyProvider({{kid, 32 bytes}, …}, index_key)`, or 
 
 ## Hashed store keys
 
-A store is never given the session identifier. The key of an entry is `s.` and the base64url of HMAC-SHA-256(index key, `oidc-session` NUL session id), or of SHA-256 of the same without a provider; an index entry's is `i.` and the same over `oidc-session-index` and the indexed value. `RelyingParty::SessionStoreKey` (`iya_oidc_session_store_key`) returns it, for an application that inspects its own store.
+A store is never given the session identifier. The key of an entry is `s.` and the base64url of HMAC-SHA-256(index key, `oidc-session` NUL session id), or of SHA-256 of the same without a provider; an index entry's is `i.` and the same over `oidc-session-index` and the indexed value. `RelyingParty::SessionStoreKey` (`iya_oidc_session_store_key`) returns it, for an application that inspects its own store. `RelyingParty::PutSession(session_id, tokens)` keeps an entry the way `Complete` does (encrypted, timed, indexed), for an application that carries a session over from elsewhere; writing a store directly bypasses all of that, and an entry written that way into the memory store is no session.
 
 **Upgrading changes the store keys**, so every session held in a persistent store signs in once more after the upgrade.
 

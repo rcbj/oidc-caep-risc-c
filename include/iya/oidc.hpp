@@ -319,6 +319,10 @@ class RelyingParty {
   void RemoveSession(const std::string &session_id);
   // nullptr restores a new MemorySessionStore.
   void SetSessionStore(std::shared_ptr<SessionStore> store);
+  // Keeps tokens under session_id as Complete does (encrypted where a key
+  // applies, created_at and last_used_at now, indexed for Shared Signals),
+  // for an application that carries a session over from elsewhere.
+  void PutSession(const std::string &session_id, const SessionTokens &tokens);
   // Keys for a store the application supplies (see CacheKeyProvider); also
   // the configuration's tokenCache.keys. nullptr: none (the default).
   void SetCacheKeyProvider(std::shared_ptr<CacheKeyProvider> keys);

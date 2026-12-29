@@ -434,7 +434,7 @@ int SignalsRemoveExactly() {
     bool removes_a;
   };
   std::vector<Case> cases = {
-      {"sessionRevoked", "{\"format\":\"opaque\",\"id\":\"sid-user-a\"}", true},
+      {"sessionRevoked", "{\"format\":\"complex\",\"session\":{\"format\":\"opaque\",\"id\":\"sid-user-a\"}}", true},
       {"sessionRevoked", iss_sub("user-a"), true},
       {"credentialChange", iss_sub("user-a"), true},
       {"tokenClaimsChange", iss_sub("user-a"), true},

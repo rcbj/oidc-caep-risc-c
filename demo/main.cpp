@@ -1242,7 +1242,7 @@ void FlowSeed(const std::string &sid, const iya::Login &login) {
   tokens.claims_json = login.claims_json;
   tokens.has_expires = true;
   tokens.expires_at = iya::NowSec() + 3600;
-  g_flow_store->Put(sid, tokens);
+  g_flow_app->rp->PutSession(sid, tokens);
   Session sess;
   sess.login = login;
   sess.expires = iya::NowSec() + 3600;
