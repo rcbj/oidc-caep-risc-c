@@ -190,7 +190,9 @@ int iya_oidc_set_session_store_cas(iya_oidc_rp *rp, const iya_oidc_session_store
 /* Keys for a store the application supplies (off by default). current writes
    the key id (1 to 64 of A-Z a-z 0-9 . _ -, NUL-terminated, at most 64 bytes)
    into kid and 32 bytes into key, and returns 1. by_id writes the 32 bytes of
-   the key kid names and returns 1, or returns 0 when it is unknown. index_key
+   the key kid names and returns 1, returns 0 when it is unknown (the entry is
+   no session for now, and is kept), or returns -1 when it cannot answer now
+   (the call fails, and the entry is kept). index_key
    writes 32 bytes that stay the same across rotations and returns 1. The
    library wipes every buffer it passed. The callbacks may be called from
    several threads at once. NULL removes the provider. tokenCache.keys in the

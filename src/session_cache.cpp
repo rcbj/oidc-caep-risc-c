@@ -103,7 +103,7 @@ bool operator==(const SessionTokens &a, const SessionTokens &b) {
   return a.access_token == b.access_token && a.token_type == b.token_type && a.refresh_token == b.refresh_token &&
          a.id_token == b.id_token && a.scope == b.scope && a.subject == b.subject && a.claims_json == b.claims_json &&
          a.has_expires == b.has_expires && (!a.has_expires || a.expires_at == b.expires_at) &&
-         a.created_at == b.created_at && a.last_used_at == b.last_used_at;
+         a.created_at == b.created_at && a.last_used_at == b.last_used_at && a.generation == b.generation;
 }
 
 bool operator!=(const SessionTokens &a, const SessionTokens &b) { return !(a == b); }
@@ -174,6 +174,7 @@ J SessionTokensToJSON(const SessionTokens &tokens) {
   if (tokens.has_expires) doc.set("expires_at", J::floating(tokens.expires_at));
   if (tokens.created_at > 0) doc.set("created_at", J::floating(tokens.created_at));
   if (tokens.last_used_at > 0) doc.set("last_used_at", J::floating(tokens.last_used_at));
+  if (!tokens.generation.empty()) doc.set("generation", J::str(tokens.generation));
   return doc;
 }
 
@@ -191,6 +192,7 @@ bool SessionTokensFromJSON(const J &doc, SessionTokens &out) {
   if (!out.has_expires) out.expires_at = 0;
   if (!AsFloat(doc.find("created_at"), out.created_at)) out.created_at = 0;
   if (!AsFloat(doc.find("last_used_at"), out.last_used_at)) out.last_used_at = 0;
+  out.generation = Sprint(doc.find("generation"));
   return true;
 }
 
@@ -311,40 +313,47 @@ bool SessionCache::Encode(const View &v, const std::string &ns, const std::strin
   return true;
 }
 
-bool SessionCache::Decode(const View &v, const std::string &ns, const std::string &slot, const SessionTokens &stored,
-                          const std::string &plain_type, J &plain) const {
+// kOpened, or kBad (tampered, malformed, plaintext where a key is configured:
+// the caller removes it), or kKept (sealed under a key id the provider does
+// not know, or with no provider now: a miss that leaves the entry, so a key
+// that is still rolling out, or a provider set again, reads it later). An
+// exception from the provider (a key service that cannot answer) propagates
+// and removes nothing.
+SessionCache::Decoded SessionCache::Decode(const View &v, const std::string &ns, const std::string &slot,
+                                           const SessionTokens &stored, const std::string &plain_type,
+                                           J &plain) const {
   if (stored.token_type == kSealedSessionType) {
-    if (!v.keys) return false;
+    if (!v.keys) return kKept;
     std::string kid;
-    if (!tokencache::EnvelopeKid(stored.access_token, kid)) return false;
+    if (!tokencache::EnvelopeKid(stored.access_token, kid)) return kBad;
     std::string bytes;
-    if (!v.keys->ById(kid, bytes)) return false;
+    if (!v.keys->ById(kid, bytes)) return kKept;
     tokencache::SecretKey key = Held(bytes);
     std::string text;
-    if (!tokencache::Open(key, ns, slot, stored.access_token, text)) return false;
+    if (!tokencache::Open(key, ns, slot, stored.access_token, text)) return kBad;
     try {
       plain = Parse(text);
     } catch (const std::exception &) {
       tokencache::Wipe(text);
-      return false;
+      return kBad;
     }
     tokencache::Wipe(text);
-    return plain.type == JType::Object;
+    return plain.type == JType::Object ? kOpened : kBad;
   }
   // An unencrypted entry is accepted only where no key is configured.
-  if (v.keys) return false;
+  if (v.keys) return kBad;
   if (plain_type.empty()) {
-    if (stored.token_type == kIndexType) return false;
+    if (stored.token_type == kIndexType) return kBad;
     plain = SessionTokensToJSON(stored);
-    return true;
+    return kOpened;
   }
-  if (stored.token_type != plain_type) return false;
+  if (stored.token_type != plain_type) return kBad;
   try {
     plain = Parse(stored.claims_json);
   } catch (const std::exception &) {
-    return false;
+    return kBad;
   }
-  return plain.type == JType::Object;
+  return plain.type == JType::Object ? kOpened : kBad;
 }
 
 bool SessionCache::Cas(const View &v, const std::string &slot, const SessionTokens *expected,
@@ -365,9 +374,11 @@ bool SessionCache::Load(const std::string &slot, SessionTokens &entry, SessionTo
   View v = Snapshot();
   if (!v.store->Get(slot, stored)) return false;
   J plain;
-  if (!Decode(v, kSessionNs, slot, stored, "", plain) || !SessionTokensFromJSON(plain, entry)) {
-    // Tampered, written under a key that is gone, or plaintext where a key
-    // is configured: no session, and the entry goes.
+  Decoded decoded = Decode(v, kSessionNs, slot, stored, "", plain);
+  if (decoded == kKept) return false;
+  if (decoded == kBad || !SessionTokensFromJSON(plain, entry)) {
+    // Tampered, malformed, or plaintext where a key is configured: no
+    // session, and the entry goes.
     Cas(v, slot, &stored, nullptr);
     return false;
   }
@@ -378,6 +389,10 @@ bool SessionCache::Load(const std::string &slot, SessionTokens &entry, SessionTo
     write = true;
   }
   if (entry.last_used_at <= 0) entry.last_used_at = entry.created_at;
+  if (entry.generation.empty()) {
+    entry.generation = tokencache::B64Url(tokencache::Random(16));
+    write = true;
+  }
   const Settings &s = v.settings;
   if ((s.absolute_lifetime_sec > 0 && now - entry.created_at >= s.absolute_lifetime_sec) ||
       (s.idle_timeout_sec > 0 && now - entry.last_used_at >= s.idle_timeout_sec)) {
@@ -398,6 +413,7 @@ void SessionCache::Insert(const std::string &slot, SessionTokens entry) {
   double now = NowSec();
   entry.created_at = now;
   entry.last_used_at = now;
+  entry.generation = tokencache::B64Url(tokencache::Random(16));
   SessionTokens out;
   Encode(v, kSessionNs, slot, "", SessionTokensToJSON(entry), out);
   if (!v.keys) WarnPlaintext();
@@ -432,7 +448,12 @@ void SessionCache::AddToIndex(const View &v, const std::string &kind, const std:
     bool present = v.store->Get(index_slot, stored);
     std::vector<std::string> slots;
     J plain;
-    if (present && Decode(v, kIndexNs, index_slot, stored, kIndexType, plain)) slots = ListOf(plain);
+    if (present) {
+      Decoded decoded = Decode(v, kIndexNs, index_slot, stored, kIndexType, plain);
+      // Under a key this process cannot read yet: leave it as it is.
+      if (decoded == kKept) return;
+      if (decoded == kOpened) slots = ListOf(plain);
+    }
     if (std::find(slots.begin(), slots.end(), slot) != slots.end()) return;
     slots.push_back(slot);
     while (slots.size() > kIndexMax) slots.erase(slots.begin());
@@ -448,7 +469,7 @@ std::vector<std::string> SessionCache::Indexed(const std::string &kind, const st
   index_slot = "i." + SlotFor(v, kIndexNs, kind + "\n" + value);
   if (!v.store->Get(index_slot, index_stored)) return {};
   J plain;
-  if (!Decode(v, kIndexNs, index_slot, index_stored, kIndexType, plain)) return {};
+  if (Decode(v, kIndexNs, index_slot, index_stored, kIndexType, plain) != kOpened) return {};
   return ListOf(plain);
 }
 
@@ -459,7 +480,9 @@ void SessionCache::Unindex(const std::string &index_slot, const std::vector<std:
     if (!v.store->Get(index_slot, stored)) return;
     std::vector<std::string> slots;
     J plain;
-    if (Decode(v, kIndexNs, index_slot, stored, kIndexType, plain)) slots = ListOf(plain);
+    Decoded decoded = Decode(v, kIndexNs, index_slot, stored, kIndexType, plain);
+    if (decoded == kKept) return;
+    if (decoded == kOpened) slots = ListOf(plain);
     std::vector<std::string> kept;
     for (const auto &slot : slots)
       if (std::find(gone.begin(), gone.end(), slot) == gone.end()) kept.push_back(slot);

@@ -222,6 +222,8 @@ class CCacheKeys : public iya::CacheKeyProvider {
     int ok = c_.by_id(c_.user, kid.c_str(), bytes);
     if (ok == 1) key.assign(reinterpret_cast<char *>(bytes), sizeof bytes);
     iya::tokencache::Wipe(bytes, sizeof bytes);
+    // Below 0: the provider cannot answer now. An error, and the entry stays.
+    if (ok < 0) throw iya::OidcError("config", "the cache key provider could not look up a key");
     return ok == 1;
   }
 

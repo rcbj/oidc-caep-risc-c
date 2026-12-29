@@ -126,6 +126,8 @@ struct EndSessionOptions {
 // The tokens of one completed sign-in, as the session token cache keeps them.
 // created_at and last_used_at (seconds since the epoch) are what the idle
 // timeout and the absolute lifetime are checked against (docs/token-cache.md).
+// generation is random per sign-in and kept across refreshes, so an entry
+// re-created after a sign-out never compares equal to the one it replaced.
 struct SessionTokens {
   std::string access_token;
   std::string token_type;
@@ -138,6 +140,7 @@ struct SessionTokens {
   bool has_expires = false;
   double created_at = 0;
   double last_used_at = 0;
+  std::string generation;
 };
 bool operator==(const SessionTokens &a, const SessionTokens &b);
 bool operator!=(const SessionTokens &a, const SessionTokens &b);
@@ -200,7 +203,9 @@ class CacheKeyProvider {
   // A-Z a-z 0-9 . _ - and exactly 32 bytes.
   virtual void Current(std::string &kid, std::string &key) = 0;
   // The key an entry names; false when the id is unknown (the entry is then
-  // no session, and is removed).
+  // no session for now, and is kept, so a key still rolling out reads it
+  // later). An exception (the key service cannot answer) fails the call and
+  // keeps the entry too.
   virtual bool ById(const std::string &kid, std::string &key) = 0;
   // 32 bytes the store keys are HMAC-SHA-256 under. It must stay the same
   // across a rotation, or every session signs in again.

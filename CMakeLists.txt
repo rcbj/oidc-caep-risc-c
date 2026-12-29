@@ -252,6 +252,8 @@ if(TARGET oidc_tests)
     tc_MemoryStoreEncrypts
     tc_AppStoreWithoutKeys
     tc_ProviderAndRotation
+    tc_ProviderUnavailable
+    tc_ReSignInDuringRefresh
     tc_Lifetimes
     tc_SignalsRemoveExactly
     tc_Redaction

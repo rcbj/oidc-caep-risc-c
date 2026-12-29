@@ -310,10 +310,15 @@ int ProviderAndRotation() {
     if (backing->entries[rp->SessionStoreKey("R2")].access_token.find("\"kid\":\"k2\"") == std::string::npos)
       return Fail("new entry not under k2");
   }
-  // k1 retired: its entry is no session, and goes.
+  // k1 not known here (retired, or not yet rolled out to this process): no
+  // session, and the entry stays, readable again once k1 is.
   rp->SetCacheKeyProvider(iya::StaticCacheKeyProvider({{"k2", Key('2')}}, Key('x')));
-  if (Signed(*rp, "R1") || Has(backing, key)) return Fail("an entry under a retired key stayed");
+  if (Signed(*rp, "R1")) return Fail("an entry under an unknown key was read");
+  if (!Has(backing, key)) return Fail("an entry under an unknown key was removed");
   if (!Signed(*rp, "R2")) return Fail("k2 entry");
+  rp->SetCacheKeyProvider(iya::StaticCacheKeyProvider({{"k2", Key('2')}, {"k1", Key('1')}}, Key('x')));
+  if (!Signed(*rp, "R1")) return Fail("the k1 entry did not read once k1 was back");
+  rp->SetCacheKeyProvider(iya::StaticCacheKeyProvider({{"k2", Key('2')}}, Key('x')));
   // Tampered.
   std::string key2 = rp->SessionStoreKey("R2");
   {
@@ -351,6 +356,95 @@ int ProviderAndRotation() {
     refused = std::string(e.code) == "config" && std::string(e.what()).find("c2hvcnQ") == std::string::npos;
   }
   if (!refused) return Fail("a short key was accepted, or the refusal printed it");
+  return 0;
+}
+
+// A key provider that cannot answer (a key service outage): the read fails
+// and the entry stays; once the provider answers again it reads.
+class FlakyKeys : public iya::CacheKeyProvider {
+ public:
+  std::atomic<bool> down{false};
+  void Current(std::string &kid, std::string &key) override {
+    if (down) throw std::runtime_error("key service unavailable");
+    kid = "k1";
+    key = Key('1');
+  }
+  bool ById(const std::string &kid, std::string &key) override {
+    if (down) throw std::runtime_error("key service unavailable");
+    if (kid != "k1") return false;
+    key = Key('1');
+    return true;
+  }
+  std::string IndexKey() override { return Key('x'); }
+};
+
+int ProviderUnavailable() {
+  Provider provider;
+  auto rp = iya::RelyingParty::Create(provider.Config());
+  auto backing = std::make_shared<Backing>();
+  rp->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  auto keys = std::make_shared<FlakyKeys>();
+  rp->SetCacheKeyProvider(keys);
+  iya::Login login = SignIn(*rp, "user-1", "U1");
+  std::string key = rp->SessionStoreKey("U1");
+  keys->down = true;
+  bool failed = false;
+  try {
+    rp->SessionAccessToken("U1");
+  } catch (const std::exception &) {
+    failed = true;
+  }
+  if (!failed) return Fail("a read succeeded with the key service down");
+  if (!Has(backing, key)) return Fail("the entry went while the key service was down");
+  keys->down = false;
+  if (rp->SessionAccessToken("U1").access_token != login.access_token) return Fail("not readable once the service was back");
+  return 0;
+}
+
+// A store whose next compare-and-set first lets another process sign the
+// session out and sign it in again: the refresh that read the first sign-in
+// must not overwrite the second.
+class InterleavingStore : public SharedStore {
+ public:
+  InterleavingStore(std::shared_ptr<Backing> b, std::function<void()> hook) : SharedStore(std::move(b), true), hook_(std::move(hook)) {}
+  int CompareAndSet(const std::string &id, const iya::SessionTokens *expected, const iya::SessionTokens *next) override {
+    if (expected && next && hook_) {
+      auto hook = std::move(hook_);
+      hook_ = nullptr;
+      hook();
+    }
+    return SharedStore::CompareAndSet(id, expected, next);
+  }
+
+ private:
+  std::function<void()> hook_;
+};
+
+int ReSignInDuringRefresh() {
+  for (bool sealed : {true, false}) {
+    Provider provider;
+    std::string config = sealed ? provider.Config(KeysConfig()) : provider.Config();
+    auto one = iya::RelyingParty::Create(config);
+    auto two = iya::RelyingParty::Create(config);
+    auto backing = std::make_shared<Backing>();
+    iya::Login second;
+    one->SetSessionStore(std::make_shared<InterleavingStore>(backing, [&] {
+      two->RemoveSession("G1");
+      second = SignIn(*two, "user-1", "G1");
+    }));
+    two->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+    iya_test_provider_set_expires_in(provider.stub, 20);
+    SignIn(*one, "user-1", "G1");
+    iya_test_provider_set_expires_in(provider.stub, 300);
+    try {
+      one->SessionAccessToken("G1");
+    } catch (const std::exception &) {
+    }
+    std::string mode = sealed ? "sealed" : "plaintext";
+    if (second.refresh_token.empty()) return Fail(mode + ": the interleaving did not run");
+    if (two->SessionAccessToken("G1").access_token != second.access_token)
+      return Fail(mode + ": the refresh overwrote the new sign-in");
+  }
   return 0;
 }
 
@@ -635,6 +729,8 @@ int main(int argc, char **argv) {
       {"tc_MemoryStoreEncrypts", MemoryStoreEncrypts},
       {"tc_AppStoreWithoutKeys", AppStoreWithoutKeys},
       {"tc_ProviderAndRotation", ProviderAndRotation},
+      {"tc_ProviderUnavailable", ProviderUnavailable},
+      {"tc_ReSignInDuringRefresh", ReSignInDuringRefresh},
       {"tc_Lifetimes", Lifetimes},
       {"tc_SignalsRemoveExactly", SignalsRemoveExactly},
       {"tc_Redaction", Redaction},

@@ -75,8 +75,9 @@ class SessionCache {
   std::string SlotFor(const View &v, const std::string &ns, const std::string &id) const;
   bool Encode(const View &v, const std::string &ns, const std::string &slot, const std::string &plain_type,
               const J &plain, SessionTokens &out) const;
-  bool Decode(const View &v, const std::string &ns, const std::string &slot, const SessionTokens &stored,
-              const std::string &plain_type, J &plain) const;
+  enum Decoded { kOpened, kBad, kKept };
+  Decoded Decode(const View &v, const std::string &ns, const std::string &slot, const SessionTokens &stored,
+                 const std::string &plain_type, J &plain) const;
   bool Cas(const View &v, const std::string &slot, const SessionTokens *expected, const SessionTokens *next) const;
   void AddToIndex(const View &v, const std::string &kind, const std::string &value, const std::string &slot);
 

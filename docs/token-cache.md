@@ -33,7 +33,9 @@ Every entry the relying party writes under a key is an envelope, `{"v":1,"kid":"
 
 A `SessionStore` (C++) receives an envelope as a `SessionTokens` whose `token_type` is `iya::kSealedSessionType` (`iya-token-cache/v1`) and whose `access_token` is the envelope; every other member is empty. A store that keeps every member as it was given keeps it. A C store (`iya_oidc_session_store`) receives the envelope itself as `tokens_json`.
 
-When a key is configured, an entry that does not decrypt or authenticate — tampered, written under a key that is no longer offered, or a plaintext entry from before the key was set — is no session: the read finds nothing, the person signs in again, and the entry is removed. It is never an error the application has to handle.
+When a key is configured, an entry that does not authenticate or is malformed — tampered, or a plaintext entry from before the key was set — is no session: the read finds nothing, the person signs in again, and the entry is removed. It is never an error the application has to handle.
+
+An entry sealed under a key id the provider does not know (`ById` returns false, or `by_id` returns 0) is no session **for now and is kept**: during a rolling rotation a process that has not received the new key yet must not delete what the others wrote, and it reads the entry once it has the key. A provider that cannot answer (an exception from `Current` or `ById`, `-1` from the C `by_id`, a key service that is down) makes the call fail and removes nothing.
 
 ## Key providers
 
@@ -71,6 +73,7 @@ One refresh per session runs in the process; other callers wait for its result. 
 
 - a sign-out (`RemoveSession`) or a Shared Signals removal while the refresh ran wins, in this process or in any other sharing the store: the entry is not brought back;
 - if the provider answers `invalid_grant` and the store meanwhile holds a different refresh token (another process rotated it first), its tokens are used; otherwise the entry is removed and the person signs in again;
+- a sign-out followed by a new sign-in under the same session id while the refresh ran keeps the new sign-in: the "version" compared is the whole stored entry, which carries a random `generation` made at each sign-in and kept across refreshes (and, sealed, a fresh nonce per write), so a re-created entry never equals the one the refresh read, and no counter restarts;
 - if only `last_used_at` moved, the write is tried again against what is there.
 
 `SessionStore::CompareAndSet` (and the C `iya_oidc_set_session_store_cas`) is optional for an application store. Without it the library reads, compares and writes, which is not atomic between processes: two processes can then both refresh, and one write can overwrite the other's. Provide it for a store several processes share.
@@ -109,4 +112,4 @@ A step that fails is reported (`OidcError("config")` / `IYA_OIDC_ERR_CONFIG`) an
 
 ## Tests
 
-`tests/token_cache_tests.cpp` (`tc_*`): the envelope (fresh nonces; a changed ciphertext, slot, namespace, key id or key fails), the memory store's encrypted entries, an application store without keys (the default path with every opt-in off), a provider with rotation, a retired key, a tampered and a legacy plaintext entry, the lifetimes and `0`, each Shared Signals event across two relying parties over one backing store (exactly the named sessions go), redaction, and the hardening helper; and, with barrier-started threads over many rounds, refreshes from two processes at once (with and without compare-and-set), a sign-out and a revocation racing a refresh, and revocations under load. `TestTokenCacheCApi` covers the C functions. The Docker test stage runs them again under ThreadSanitizer.
+`tests/token_cache_tests.cpp` (`tc_*`): the envelope (fresh nonces; a changed ciphertext, slot, namespace, key id or key fails), the memory store's encrypted entries, an application store without keys (the default path with every opt-in off), a provider with rotation, an unknown key id (kept, and read once the key is back), a provider that cannot answer (the entry stays), a sign-out and sign-in by another process between a refresh's read and its write (the new sign-in is kept, sealed and plaintext), a tampered and a legacy plaintext entry, the lifetimes and `0`, each Shared Signals event across two relying parties over one backing store (exactly the named sessions go), redaction, and the hardening helper; and, with barrier-started threads over many rounds, refreshes from two processes at once (with and without compare-and-set), a sign-out and a revocation racing a refresh, and revocations under load. `TestTokenCacheCApi` covers the C functions. The Docker test stage runs them again under ThreadSanitizer.

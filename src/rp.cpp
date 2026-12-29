@@ -2052,6 +2052,7 @@ Access RelyingParty::SessionAccessToken(const std::string &session_id) {
     SessionTokens next = TokensOf(renewed);
     next.created_at = tokens.created_at;
     next.last_used_at = NowSec();
+    next.generation = tokens.generation;
     bool written = false;
     for (int attempt = 0; attempt < 8 && !written; attempt++) {
       if (cache.Replace(slot_key, stored, next)) {
@@ -2060,6 +2061,8 @@ Access RelyingParty::SessionAccessToken(const std::string &session_id) {
       }
       SessionTokens current;
       if (!cache.Load(slot_key, current, stored, false)) throw OidcError("validation", kSignedOut);
+      // Signed out and signed in again meanwhile: that sign-in's tokens stay.
+      if (current.generation != tokens.generation) throw OidcError("validation", kSignedOut);
       if (current.refresh_token != tokens.refresh_token) {
         // Another process refreshed meanwhile and its tokens are the ones kept.
         if (fresh(current, access)) return access;
