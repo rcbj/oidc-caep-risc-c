@@ -11,6 +11,7 @@
 #include <ctime>
 #include <filesystem>
 #include <mutex>
+#include <set>
 #include <optional>
 #include <utility>
 
@@ -2146,6 +2147,20 @@ size_t RelyingParty::RemoveSessionsForSignal(const std::string &event_type, cons
   size_t removed = 0;
   if (!subject.person.empty()) removed += RemoveSessionsOf("sub", subject.person);
   if (!subject.email.empty()) removed += RemoveSessionsOf("email", subject.email);
+  if (subject.person.empty() && subject.email.empty() && !subject.idp_session.empty()) {
+    // An account-wide event that names only a session: every session of the
+    // people that session belongs to.
+    std::string index_slot;
+    SessionTokens index_stored;
+    std::set<std::string> people;
+    for (const auto &slot_key : impl_->cache.Indexed("sid", subject.idp_session, index_slot, index_stored)) {
+      SessionTokens entry;
+      SessionTokens stored;
+      if (impl_->cache.Load(slot_key, entry, stored, false) && !entry.subject.empty()) people.insert(entry.subject);
+    }
+    removed += RemoveSessionsOf("sid", subject.idp_session);
+    for (const auto &person : people) removed += RemoveSessionsOf("sub", person);
+  }
   return removed;
 }
 

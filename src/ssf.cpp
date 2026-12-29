@@ -702,17 +702,39 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
     }
   }
 
+  // The tracked sessions an event names. Only CAEP session-revoked narrows to
+  // the IdP session in a complex subject; every other event is about the
+  // account, and names every session of its person (or email), including
+  // when the subject names only a session: then the people of that session.
   std::vector<std::string> SessionsFor(const std::string &event_type, const SubjectFields &subject) {
     if (event_type == EventByName("verification") || event_type == EventByName("streamUpdated")) return {};
-    if (!subject.idp_session.empty()) {
-      auto found = index.FindIf([&](const J &session) { return Sprint(session.find("idp_session")) == subject.idp_session; });
-      if (!found.empty() || event_type == EventByName("sessionRevoked")) return found;
-    }
+    auto idp_of = [](const J &session) { return Sprint(session.find("idp_session")); };
+    if (event_type == EventByName("sessionRevoked") && !subject.idp_session.empty())
+      return index.FindIf([&](const J &session) { return idp_of(session) == subject.idp_session; });
     if (!subject.person.empty())
       return index.FindIf([&](const J &session) { return Sprint(session.find("person")) == subject.person; });
     if (!subject.email.empty()) {
       std::string wanted = ToLower(subject.email);
       return index.FindIf([&](const J &session) { return Sprint(session.find("email")) == wanted; });
+    }
+    if (!subject.idp_session.empty()) {
+      std::set<std::string> people;
+      std::set<std::string> mails;
+      index.FindIf([&](const J &session) {
+        if (idp_of(session) == subject.idp_session) {
+          people.insert(Sprint(session.find("person")));
+          mails.insert(Sprint(session.find("email")));
+        }
+        return false;
+      });
+      people.erase("");
+      mails.erase("");
+      return index.FindIf([&](const J &session) {
+        std::string person = Sprint(session.find("person"));
+        std::string email = Sprint(session.find("email"));
+        return idp_of(session) == subject.idp_session || (!person.empty() && people.count(person)) ||
+               (person.empty() && !email.empty() && mails.count(email));
+      });
     }
     return {};
   }

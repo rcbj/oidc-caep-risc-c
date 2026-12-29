@@ -16,6 +16,7 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -580,6 +581,106 @@ int SignalNotAckedOnFailure() {
   return 0;
 }
 
+// The receiver's own tracked sessions: an account-wide event with a complex
+// {user, session} subject ends every session of the user; only CAEP
+// session-revoked narrows to the session; an account event naming only a
+// session ends every session of that session's person.
+int AccountEventEndsEveryTrackedSession() {
+  iya_test_tx *tx = iya_test_tx_start();
+  iya::SignalsReceiver::Options opts;
+  opts.headers = [] { return std::map<std::string, std::string>{{"Authorization", "Bearer app-token"}}; };
+  opts.poll_interval_ms = 60000;
+  std::mutex mu;
+  std::vector<std::string> ended;
+  auto rx = iya::SignalsReceiver::New(
+      iya_test_tx_url(tx),
+      [&](const std::vector<std::string> &ids, const iya::SignalEvent &) {
+        std::lock_guard<std::mutex> lock(mu);
+        ended.insert(ended.end(), ids.begin(), ids.end());
+      },
+      opts);
+  rx->Start();
+  for (int i = 0; i < 300 && iya_test_tx_polls(tx) < 1; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  std::string iss = iya_test_tx_url(tx);
+  auto user_a = "{\"format\":\"iss_sub\",\"iss\":\"" + iss + "\",\"sub\":\"user-a\"}";
+  auto complex = "{\"format\":\"complex\",\"user\":" + user_a + ",\"session\":{\"format\":\"opaque\",\"id\":\"IDP-1\"}}";
+  auto only_session = std::string("{\"format\":\"complex\",\"session\":{\"format\":\"opaque\",\"id\":\"IDP-1\"}}");
+  auto run = [&](const char *event, const std::string &subject) {
+    rx->Track("T-a1", "user-a", "", "IDP-1");
+    rx->Track("T-a2", "user-a", "", "IDP-2");
+    rx->Track("T-b1", "user-b", "", "IDP-3");
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      ended.clear();
+    }
+    iya_oidc_string_free(iya_test_tx_deliver(tx, iya::EventURI(event), subject.c_str(), nullptr, 0));
+    rx->PollOnce();
+    std::lock_guard<std::mutex> lock(mu);
+    std::vector<std::string> out = ended;
+    std::sort(out.begin(), out.end());
+    rx->Untrack("T-a1");
+    rx->Untrack("T-a2");
+    rx->Untrack("T-b1");
+    return out;
+  };
+  std::vector<std::string> both = {"T-a1", "T-a2"};
+  for (const char *event : {"accountDisabled", "credentialCompromise", "sessionsRevoked", "accountPurged"}) {
+    if (run(event, complex) != both) return Fail(std::string(event) + " with a complex subject did not end every session");
+    if (run(event, only_session) != both) return Fail(std::string(event) + " naming a session did not end its person's");
+  }
+  if (run("sessionRevoked", complex) != std::vector<std::string>{"T-a1"}) return Fail("session-revoked did not narrow");
+  rx->Stop();
+  rx.reset();
+  iya_test_tx_free(tx);
+  return 0;
+}
+
+// A removal that misses because the index entry is under a key this process
+// does not have is a failed removal: the SET is not acknowledged, and once
+// the key is there the redelivered SET removes the entries.
+int UnknownKidNotAcked() {
+  Provider provider;
+  iya_test_tx *tx = iya_test_tx_start();
+  auto signer = iya::RelyingParty::Create(provider.Config(KeysConfig()));
+  auto watcher = iya::RelyingParty::Create(provider.Config());
+  auto backing = std::make_shared<Backing>();
+  signer->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  watcher->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  watcher->SetCacheKeyProvider(iya::StaticCacheKeyProvider({{"k2", Key('2')}}, Key('x')));
+  signer->IndexSessionsForSignals(true);
+  iya::SignalsReceiver::Options opts;
+  opts.headers = [] { return std::map<std::string, std::string>{{"Authorization", "Bearer app-token"}}; };
+  opts.poll_interval_ms = 60000;
+  opts.relying_party = watcher.get();
+  auto rx = iya::SignalsReceiver::New(
+      iya_test_tx_url(tx), [](const std::vector<std::string> &, const iya::SignalEvent &) {}, opts);
+  rx->Start();
+  for (int i = 0; i < 300 && iya_test_tx_polls(tx) < 1; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  SignIn(*signer, "user-a", "K1");
+  std::string subject = "{\"format\":\"iss_sub\",\"iss\":\"" + std::string(iya_test_tx_url(tx)) + "\",\"sub\":\"user-a\"}";
+  char *jti = iya_test_tx_deliver(tx, iya::EventURI("accountDisabled"), subject.c_str(), nullptr, 0);
+  std::string sent = jti;
+  iya_oidc_string_free(jti);
+  int acks = iya_test_tx_ack_count(tx);
+  rx->PollOnce();
+  rx->PollOnce();
+  for (int i = acks; i < iya_test_tx_ack_count(tx); i++)
+    if (sent == iya_test_tx_ack_at(tx, i)) return Fail("a SET whose removal missed under an unknown key was acknowledged");
+  if (!Has(backing, signer->SessionStoreKey("K1"))) return Fail("the entry went without its key");
+  watcher->SetCacheKeyProvider(iya::StaticCacheKeyProvider({{"k2", Key('2')}, {"k1", Key('1')}}, Key('x')));
+  rx->PollOnce();
+  rx->PollOnce();
+  bool acked = false;
+  for (int i = acks; i < iya_test_tx_ack_count(tx); i++)
+    if (sent == iya_test_tx_ack_at(tx, i)) acked = true;
+  if (!acked) return Fail("the redelivered SET was not acknowledged");
+  if (Has(backing, signer->SessionStoreKey("K1"))) return Fail("the redelivered SET did not remove the entry");
+  rx->Stop();
+  rx.reset();
+  iya_test_tx_free(tx);
+  return 0;
+}
+
 // idleTimeoutSec and absoluteLifetimeSec at the read; 0 turns one off; the
 // read writes lastUsedAt back.
 int Lifetimes() {
@@ -662,6 +763,12 @@ int SignalsRemoveExactly() {
   std::vector<Case> cases = {
       {"sessionRevoked", "{\"format\":\"complex\",\"session\":{\"format\":\"opaque\",\"id\":\"sid-user-a\"}}", true},
       {"sessionRevoked", iss_sub("user-a"), true},
+      {"accountDisabled",
+       "{\"format\":\"complex\",\"user\":" + iss_sub("user-a") +
+           ",\"session\":{\"format\":\"opaque\",\"id\":\"sid-user-a\"}}",
+       true},
+      {"credentialCompromise", "{\"format\":\"complex\",\"session\":{\"format\":\"opaque\",\"id\":\"sid-user-a\"}}",
+       true},
       {"credentialChange", iss_sub("user-a"), true},
       {"tokenClaimsChange", iss_sub("user-a"), true},
       {"sessionsRevoked", iss_sub("user-a"), true},
@@ -866,6 +973,8 @@ int main(int argc, char **argv) {
       {"tc_IndexCapSignsOutOldest", IndexCapSignsOutOldest},
       {"tc_IndexFailureFailsSignIn", IndexFailureFailsSignIn},
       {"tc_SignalNotAckedOnFailure", SignalNotAckedOnFailure},
+      {"tc_AccountEventEndsEveryTrackedSession", AccountEventEndsEveryTrackedSession},
+      {"tc_UnknownKidNotAcked", UnknownKidNotAcked},
       {"tc_Lifetimes", Lifetimes},
       {"tc_SignalsRemoveExactly", SignalsRemoveExactly},
       {"tc_Redaction", Redaction},

@@ -257,6 +257,8 @@ if(TARGET oidc_tests)
     tc_IndexCapSignsOutOldest
     tc_IndexFailureFailsSignIn
     tc_SignalNotAckedOnFailure
+    tc_AccountEventEndsEveryTrackedSession
+    tc_UnknownKidNotAcked
     tc_Lifetimes
     tc_SignalsRemoveExactly
     tc_Redaction

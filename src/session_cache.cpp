@@ -525,7 +525,10 @@ std::vector<std::string> SessionCache::Indexed(const std::string &kind, const st
   index_slot = "i." + SlotFor(v, kIndexNs, kind + "\n" + value);
   if (!v.store->Get(index_slot, index_stored)) return {};
   J plain;
-  if (Decode(v, kIndexNs, index_slot, index_stored, kIndexType, plain) != kOpened) return {};
+  // An index entry this process cannot read (a key it does not have, or one
+  // that does not authenticate) is a failed removal, never "no sessions".
+  if (Decode(v, kIndexNs, index_slot, index_stored, kIndexType, plain) != kOpened)
+    throw OidcError("config", "the session index entry could not be read");
   return ListOf(plain);
 }
 
