@@ -219,8 +219,9 @@ std::shared_ptr<CacheKeyProvider> StaticCacheKeyProvider(
 
 // Opt-in process hardening; the library never calls it. kHardenNoDumps is
 // prctl(PR_SET_DUMPABLE, 0) (no core dump and no ptrace by the same user),
-// kHardenNoCoreFiles is setrlimit(RLIMIT_CORE, 0), and kHardenLockKeys locks
-// every cache key made afterwards into memory (mlock). Throws
+// kHardenNoCoreFiles is setrlimit(RLIMIT_CORE, 0), and kHardenLockKeys holds
+// every cache key made afterwards in OpenSSL's secure heap (Linux: also
+// MADV_DONTDUMP); kHardenNoDumps is Linux only. Throws
 // OidcError("config") naming the step that failed; the others still apply.
 enum HardenFlags : unsigned {
   kHardenNoDumps = 1,
@@ -410,6 +411,9 @@ struct SignalEvent {
   // Session token cache entries this event removed (RemoveSessionsForSignal),
   // when the receiver was built for a relying party.
   size_t cached_sessions_removed = 0;
+  // Set when removing them failed (the store or the key provider). The SET is
+  // then not acknowledged, so the transmitter delivers it again.
+  std::string cached_sessions_error;
 };
 
 class SignalsReceiver {

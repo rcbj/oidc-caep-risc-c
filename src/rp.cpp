@@ -2033,7 +2033,7 @@ Access RelyingParty::SessionAccessToken(const std::string &session_id) {
       SessionTokens now_stored;
       std::lock_guard<std::mutex> lock(slot->state);
       if (slot->removals == removals && cache.Load(slot_key, now, now_stored, false) &&
-          now.refresh_token != tokens.refresh_token && fresh(now, access))
+          now.generation == tokens.generation && now.refresh_token != tokens.refresh_token && fresh(now, access))
         return access;
     }
     drop();
@@ -2120,7 +2120,13 @@ size_t RelyingParty::RemoveSessionsOf(const std::string &kind, const std::string
     slot->removals++;
     SessionTokens entry;
     SessionTokens stored;
-    if (impl_->cache.Load(slot_key, entry, stored, false)) removed++;
+    // The entry goes whatever reading it does: a key provider that cannot
+    // answer must not keep a revoked session.
+    try {
+      if (impl_->cache.Load(slot_key, entry, stored, false)) removed++;
+    } catch (const std::exception &) {
+      removed++;
+    }
     impl_->cache.Remove(slot_key);
   }
   if (!slots.empty()) impl_->cache.Unindex(index_slot, slots);

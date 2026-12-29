@@ -254,6 +254,9 @@ if(TARGET oidc_tests)
     tc_ProviderAndRotation
     tc_ProviderUnavailable
     tc_ReSignInDuringRefresh
+    tc_IndexCapSignsOutOldest
+    tc_IndexFailureFailsSignIn
+    tc_SignalNotAckedOnFailure
     tc_Lifetimes
     tc_SignalsRemoveExactly
     tc_Redaction

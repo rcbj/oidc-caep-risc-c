@@ -90,7 +90,9 @@ A receiver built for a relying party removes the cache entries an event ends, th
 
 The subject is matched on its `sub` (`iss_sub`, or the user of a complex subject) and on its email (`email` format, case-insensitive). Anything the receiver did before (`on_end` for tracked sessions, the handlers) still happens. `SignalEvent::cached_sessions_removed` is the number of entries the event removed. `RelyingParty::RemoveSessionsOf("sub" | "sid" | "email", value)` (`iya_oidc_sessions_remove_of`) does the same on demand.
 
-The indexes are written once a receiver is built for the relying party. In a deployment where the processes that sign people in do not run the receiver, set `tokenCache.sharedSignalsIndex: true` (or call `IndexSessionsForSignals(true)`) in those processes. With no receiver and no switch, no index entry is written and the store holds exactly one entry per session, as before. An index entry keeps the store keys of at most 256 sessions (the oldest go first); a key whose session already ended is harmless.
+The indexes are written once a receiver is built for the relying party. In a deployment where the processes that sign people in do not run the receiver, set `tokenCache.sharedSignalsIndex: true` (or call `IndexSessionsForSignals(true)`) in those processes. With no receiver and no switch, no index entry is written and the store holds exactly one entry per session, as before. A sign-in is indexed before its session is written, and a sign-in that cannot be indexed (the index entry kept changing, or it is sealed under a key this process does not have) fails, so no session exists that a signal could not reach. An index entry keeps the store keys of at most 256 sessions of one subject, sid or email: the 257th signs the oldest out (its entry is removed). Each write of an index entry also drops the keys whose sessions are gone, once they are five minutes old.
+
+When removing the entries fails (the store or the key provider cannot answer), the error is written to standard error, `SignalEvent::cached_sessions_error` says what it was, and the SET is neither acknowledged nor refused, so the transmitter delivers it again. A key provider that cannot answer while the entries are read does not stop their removal.
 
 ## Redaction
 
@@ -104,11 +106,16 @@ Cache keys are held in buffers that are wiped with `OPENSSL_cleanse` when they a
 
 | Flag | Effect |
 |---|---|
-| `kHardenNoDumps` (`IYA_OIDC_HARDEN_NO_DUMPS`) | `prctl(PR_SET_DUMPABLE, 0)`: no core dump, and no `ptrace` attach by the same user |
+| `kHardenNoDumps` (`IYA_OIDC_HARDEN_NO_DUMPS`) | `prctl(PR_SET_DUMPABLE, 0)`: no core dump, and no `ptrace` attach by the same user. Linux only; elsewhere it reports "not supported on this platform" |
 | `kHardenNoCoreFiles` (`IYA_OIDC_HARDEN_NO_CORE_FILES`) | `setrlimit(RLIMIT_CORE, 0)` |
-| `kHardenLockKeys` (`IYA_OIDC_HARDEN_LOCK_KEYS`) | every cache key made afterwards is locked into memory (`mlock`), so it is never swapped out |
+| `kHardenLockKeys` (`IYA_OIDC_HARDEN_LOCK_KEYS`) | makes OpenSSL's secure heap (`CRYPTO_secure_malloc_init`, 64 KiB) unless the application already has: one arena with guard pages, locked into memory and on Linux excluded from core dumps (`MADV_DONTDUMP`). Every cache key made afterwards is held there; keys are never locked one by one. An application that sets up the secure heap itself gets the same without the flag |
 
 A step that fails is reported (`OidcError("config")` / `IYA_OIDC_ERR_CONFIG`) and the others still apply.
+
+## Upgrading from 0.5
+
+- **Store keys and entries change.** The store is given the hashed key, never the session id, and the built-in `MemorySessionStore` holds sealed entries. An application that seeds or reads a `MemorySessionStore` (or its own store) directly by session id sees nothing there: use `PutSession` and `SessionStoreKey`. Sessions in a persistent store sign in once more.
+- **The C++ ABI changed**: `SessionTokens` has new members (`created_at`, `last_used_at`, `generation`), `SessionStore` has a new virtual `CompareAndSet`, `SignalEvent` has `cached_sessions_removed` and `cached_sessions_error`, and `MemorySessionStore` overrides it. Rebuild everything that includes `iya/oidc.hpp`. The C API only gained functions; its existing functions and structures are unchanged.
 
 ## Tests
 

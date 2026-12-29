@@ -24,8 +24,13 @@ const char *const kIndexType = "iya-token-cache-index/v1";
 constexpr double kTouchEverySec = 60;
 // Compare-and-set retries for an index entry several writers update.
 constexpr int kIndexTries = 16;
-// The sessions one index entry keeps (the oldest go first).
+// The sessions one index entry keeps. Past it the oldest session is signed
+// out (its entry removed), so a signal for the subject still reaches every
+// session that exists.
 constexpr size_t kIndexMax = 256;
+// An indexed slot with no session is pruned only once it is this old (a
+// sign-in indexes before it writes the session).
+constexpr double kPruneAfterSec = 300;
 
 std::once_flag g_plain_warning;
 
@@ -59,12 +64,12 @@ class EphemeralKeys : public CacheKeyProvider {
   tokencache::SecretKey index_;
 };
 
-// A provider's key as a SecretKey; the copy it handed back is wiped.
-tokencache::SecretKey Held(std::string &bytes) {
-  tokencache::SecretKey key(bytes);
-  tokencache::Wipe(bytes);
-  return key;
-}
+// The bytes a provider handed back, used for one operation in place (no
+// further copy) and wiped when the scope ends, however it ends.
+struct WipedOnExit {
+  std::string &bytes;
+  ~WipedOnExit() { tokencache::Wipe(bytes); }
+};
 
 bool SameTokens(const SessionTokens &a, const SessionTokens &b) { return a == b; }
 
@@ -77,11 +82,32 @@ std::vector<std::string> ListOf(const J &doc) {
   return out;
 }
 
-J DocOf(const std::vector<std::string> &slots) {
+// When each slot joined the index (seconds); a slot a sign-in has indexed
+// but not written yet is not pruned as gone until kPruneAfterSec has passed.
+std::map<std::string, double> AddedOf(const J &doc) {
+  std::map<std::string, double> out;
+  const J *added = doc.find("added");
+  if (added && added->type == JType::Object)
+    for (const auto &kv : added->o) {
+      double at = 0;
+      if (AsFloat(&kv.second, at)) out[kv.first] = at;
+    }
+  return out;
+}
+
+J DocOf(const std::vector<std::string> &slots, const std::map<std::string, double> *added = nullptr) {
   J list = J::arr();
-  for (const auto &slot : slots) list.a.push_back(J::str(slot));
+  J when = J::obj();
+  for (const auto &slot : slots) {
+    list.a.push_back(J::str(slot));
+    if (added) {
+      auto it = added->find(slot);
+      if (it != added->end()) when.set(slot, J::floating(it->second));
+    }
+  }
   J doc = J::obj();
   doc.set("sessions", list);
+  if (added) doc.set("added", when);
   return doc;
 }
 
@@ -280,8 +306,9 @@ SessionCache::View SessionCache::Snapshot() const {
 std::string SessionCache::SlotFor(const View &v, const std::string &ns, const std::string &id) const {
   if (!v.keys) return tokencache::SlotKey(nullptr, ns, id);
   std::string bytes = v.keys->IndexKey();
-  tokencache::SecretKey index = Held(bytes);
-  return tokencache::SlotKey(&index, ns, id);
+  WipedOnExit wiped{bytes};
+  if (bytes.size() != tokencache::kKeyBytes) throw OidcError("config", "the cache index key is not 32 bytes");
+  return tokencache::SlotKey(tokencache::KeyRef(bytes), ns, id);
 }
 
 std::string SessionCache::Slot(const std::string &session_id) const {
@@ -295,7 +322,8 @@ bool SessionCache::Encode(const View &v, const std::string &ns, const std::strin
     std::string kid;
     std::string bytes;
     v.keys->Current(kid, bytes);
-    tokencache::SecretKey key = Held(bytes);
+    WipedOnExit wiped{bytes};
+    const std::string &key = bytes;
     std::string text = Stringify(plain);
     try {
       out.access_token = tokencache::Seal(key, kid, ns, slot, text);
@@ -327,8 +355,9 @@ SessionCache::Decoded SessionCache::Decode(const View &v, const std::string &ns,
     std::string kid;
     if (!tokencache::EnvelopeKid(stored.access_token, kid)) return kBad;
     std::string bytes;
+    WipedOnExit wiped{bytes};
     if (!v.keys->ById(kid, bytes)) return kKept;
-    tokencache::SecretKey key = Held(bytes);
+    const std::string &key = bytes;
     std::string text;
     if (!tokencache::Open(key, ns, slot, stored.access_token, text)) return kBad;
     try {
@@ -417,11 +446,14 @@ void SessionCache::Insert(const std::string &slot, SessionTokens entry) {
   SessionTokens out;
   Encode(v, kSessionNs, slot, "", SessionTokensToJSON(entry), out);
   if (!v.keys) WarnPlaintext();
+  // Indexed first: a session a signal could not find is never written. A
+  // failure here fails the sign-in.
+  if (v.settings.index) {
+    AddToIndex(v, "sub", entry.subject, slot);
+    AddToIndex(v, "sid", ClaimOf(entry.claims_json, "sid"), slot);
+    AddToIndex(v, "email", ToLower(ClaimOf(entry.claims_json, "email")), slot);
+  }
   v.store->Put(slot, out);
-  if (!v.settings.index) return;
-  AddToIndex(v, "sub", entry.subject, slot);
-  AddToIndex(v, "sid", ClaimOf(entry.claims_json, "sid"), slot);
-  AddToIndex(v, "email", ToLower(ClaimOf(entry.claims_json, "email")), slot);
 }
 
 bool SessionCache::Replace(const std::string &slot, SessionTokens &stored, const SessionTokens &entry) {
@@ -450,17 +482,41 @@ void SessionCache::AddToIndex(const View &v, const std::string &kind, const std:
     J plain;
     if (present) {
       Decoded decoded = Decode(v, kIndexNs, index_slot, stored, kIndexType, plain);
-      // Under a key this process cannot read yet: leave it as it is.
-      if (decoded == kKept) return;
+      // Under a key this process cannot read: a sign-in it could not index
+      // would be out of reach of a signal, so it is refused.
+      if (decoded == kKept)
+        throw OidcError("config", "the session index entry is under a cache key this process does not have");
       if (decoded == kOpened) slots = ListOf(plain);
     }
-    if (std::find(slots.begin(), slots.end(), slot) != slots.end()) return;
-    slots.push_back(slot);
-    while (slots.size() > kIndexMax) slots.erase(slots.begin());
+    std::map<std::string, double> added = plain.type == JType::Object ? AddedOf(plain) : std::map<std::string, double>();
+    double now = NowSec();
+    // Sessions that are gone (signed out, expired, removed) leave the index
+    // in the same write.
+    std::vector<std::string> live;
+    for (const auto &one : slots) {
+      SessionTokens there;
+      auto at = added.find(one);
+      bool young = at != added.end() && now - at->second < kPruneAfterSec;
+      if (one == slot || young || v.store->Get(one, there)) live.push_back(one);
+    }
+    if (std::find(live.begin(), live.end(), slot) == live.end()) {
+      live.push_back(slot);
+      added[slot] = now;
+    }
+    std::vector<std::string> evicted;
+    while (live.size() > kIndexMax) {
+      evicted.push_back(live.front());
+      live.erase(live.begin());
+    }
     SessionTokens next;
-    Encode(v, kIndexNs, index_slot, kIndexType, DocOf(slots), next);
-    if (Cas(v, index_slot, present ? &stored : nullptr, &next)) return;
+    if (present && live == slots) return;
+    Encode(v, kIndexNs, index_slot, kIndexType, DocOf(live, &added), next);
+    if (Cas(v, index_slot, present ? &stored : nullptr, &next)) {
+      for (const auto &gone : evicted) v.store->Remove(gone);
+      return;
+    }
   }
+  throw OidcError("config", "the session could not be indexed for Shared Signals (the index entry kept changing)");
 }
 
 std::vector<std::string> SessionCache::Indexed(const std::string &kind, const std::string &value,
@@ -491,7 +547,8 @@ void SessionCache::Unindex(const std::string &index_slot, const std::vector<std:
       continue;
     }
     SessionTokens next;
-    Encode(v, kIndexNs, index_slot, kIndexType, DocOf(kept), next);
+    std::map<std::string, double> added = AddedOf(plain);
+    Encode(v, kIndexNs, index_slot, kIndexType, DocOf(kept, &added), next);
     if (Cas(v, index_slot, &stored, &next)) return;
   }
 }

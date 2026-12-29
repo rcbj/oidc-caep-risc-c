@@ -717,7 +717,10 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
     return {};
   }
 
-  void Handle(const std::string &jti, const std::string &token) {
+  // True when the SET is done with (acknowledge it); false when it has to be
+  // delivered again. Throws when it is refused.
+  bool Handle(const std::string &jti, const std::string &token) {
+    bool retry = false;
     auto keys_now = Jwks(false);
     J header;
     J payload;
@@ -787,7 +790,12 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
         // store loses the entries, tracked here or not.
         try {
           event.cached_sessions_removed = relying_party->RemoveSessionsForSignal(ev.first, subject);
-        } catch (const std::exception &) {
+        } catch (const std::exception &e) {
+          event.cached_sessions_error = e.what();
+          retry = true;
+          Note(std::string("oidc: error: the session token cache entries a Shared Signals event ends could not be "
+                           "removed; the SET is not acknowledged, so it is delivered again: ") +
+               e.what());
         }
       }
       if (ends) {
@@ -820,6 +828,7 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
         }
       }
     }
+    return !retry;
   }
 
   bool PollNow() {
@@ -867,8 +876,9 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
     if (sets && sets->type == JType::Object) {
       for (const auto &kv : sets->o) {
         std::string token = kv.second.type == JType::String ? kv.second.s : Sprint(&kv.second);
+        bool done = false;
         try {
-          Handle(kv.first, token);
+          done = Handle(kv.first, token);
         } catch (const std::exception &e) {
           std::string description = e.what();
           std::string code = "invalid_request";
@@ -879,6 +889,8 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
           errs.emplace_back(kv.first, ErrDoc{code, description});
           continue;
         }
+        // Neither acknowledged nor refused: the transmitter delivers it again.
+        if (!done) continue;
         std::lock_guard<std::mutex> lock(mu);
         ack.push_back(kv.first);
       }

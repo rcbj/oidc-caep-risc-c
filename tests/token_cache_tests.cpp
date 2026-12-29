@@ -231,6 +231,21 @@ int EnvelopeRoundTrip() {
   if (tc::SlotKey(nullptr, "ns", "a") == tc::SlotKey(&key, "ns", "a")) return Fail("hmac equals sha-256");
   if (tc::SlotKey(&key, "ns", "a") != tc::SlotKey(&key, "ns", "a")) return Fail("slot key not stable");
   if (tc::SlotKey(&key, "ns", "a") == tc::SlotKey(&key, "ns2", "a")) return Fail("namespace not in the slot key");
+  if (tc::SlotKey(&key, "ns", "a") != tc::SlotKey(tc::KeyRef(Key('a')), "ns", "a")) return Fail("borrowed key differs");
+  // Strict base64url: one encoding per byte string.
+  std::string bytes;
+  if (!tc::UnB64Url("QQ", bytes) || bytes != "A") return Fail("canonical base64url refused");
+  if (tc::UnB64Url("QR", bytes)) return Fail("non-canonical last character accepted");
+  if (tc::UnB64Url("QQ==", bytes) || tc::UnB64Url("Q", bytes) || tc::UnB64Url("Q+", bytes)) return Fail("bad base64url");
+  // A failure of OpenSSL itself (here a key of the wrong size) is an error,
+  // never "this entry is bad".
+  bool threw = false;
+  try {
+    tc::Open(tc::KeyRef(std::string(16, 'a')), "ns", "slot", one, out);
+  } catch (const std::runtime_error &) {
+    threw = true;
+  }
+  if (!threw) return Fail("Open took a key of the wrong size as a bad entry");
   return 0;
 }
 
@@ -445,6 +460,123 @@ int ReSignInDuringRefresh() {
     if (two->SessionAccessToken("G1").access_token != second.access_token)
       return Fail(mode + ": the refresh overwrote the new sign-in");
   }
+  return 0;
+}
+
+// The index keeps at most 256 sessions of one subject: the 257th sign-in
+// signs the oldest out, so a signal for the subject still reaches every
+// session there is.
+int IndexCapSignsOutOldest() {
+  Provider provider;
+  auto rp = iya::RelyingParty::Create(provider.Config(KeysConfig()));
+  auto backing = std::make_shared<Backing>();
+  rp->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  rp->IndexSessionsForSignals(true);
+  iya::SessionTokens tokens;
+  tokens.access_token = "at";
+  tokens.token_type = "Bearer";
+  tokens.subject = "user-cap";
+  tokens.has_expires = true;
+  tokens.expires_at = 4102444800;
+  for (int i = 0; i < 257; i++) rp->PutSession("C-" + std::to_string(i), tokens);
+  if (Has(backing, rp->SessionStoreKey("C-0"))) return Fail("the session past the index cap stayed");
+  if (!Has(backing, rp->SessionStoreKey("C-256"))) return Fail("the newest session went");
+  if (rp->RemoveSessionsOf("sub", "user-cap") != 256) return Fail("not every indexed session was removed");
+  for (int i = 0; i < 257; i++)
+    if (Has(backing, rp->SessionStoreKey("C-" + std::to_string(i)))) return Fail("a session of the subject stayed");
+  return 0;
+}
+
+// A store whose index entries never take a write: the sign-in fails, and no
+// session is written that a signal could not find.
+class IndexRefusingStore : public SharedStore {
+ public:
+  using SharedStore::SharedStore;
+  int CompareAndSet(const std::string &id, const iya::SessionTokens *expected, const iya::SessionTokens *next) override {
+    if (id.compare(0, 2, "i.") == 0) return 0;
+    return SharedStore::CompareAndSet(id, expected, next);
+  }
+};
+
+int IndexFailureFailsSignIn() {
+  Provider provider;
+  auto rp = iya::RelyingParty::Create(provider.Config(KeysConfig()));
+  auto backing = std::make_shared<Backing>();
+  rp->SetSessionStore(std::make_shared<IndexRefusingStore>(backing, true));
+  rp->IndexSessionsForSignals(true);
+  bool failed = false;
+  try {
+    SignIn(*rp, "user-1", "F1");
+  } catch (const iya::OidcError &) {
+    failed = true;
+  }
+  if (!failed) return Fail("a sign-in that could not be indexed succeeded");
+  if (Has(backing, rp->SessionStoreKey("F1"))) return Fail("a session that could not be indexed was written");
+  return 0;
+}
+
+// A removal that fails (the store cannot answer): the event carries the
+// error, the SET is not acknowledged, and the redelivered SET removes the
+// entries once the store answers again.
+class FailingStore : public SharedStore {
+ public:
+  using SharedStore::SharedStore;
+  std::atomic<bool> down{false};
+  bool Get(const std::string &id, iya::SessionTokens &out) override {
+    if (down) throw std::runtime_error("store unavailable");
+    return SharedStore::Get(id, out);
+  }
+};
+
+int SignalNotAckedOnFailure() {
+  Provider provider;
+  iya_test_tx *tx = iya_test_tx_start();
+  std::string config = provider.Config(KeysConfig());
+  auto signer = iya::RelyingParty::Create(config);
+  auto watcher = iya::RelyingParty::Create(config);
+  auto backing = std::make_shared<Backing>();
+  signer->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  auto failing = std::make_shared<FailingStore>(backing, true);
+  watcher->SetSessionStore(failing);
+  signer->IndexSessionsForSignals(true);
+  iya::SignalsReceiver::Options opts;
+  opts.headers = [] { return std::map<std::string, std::string>{{"Authorization", "Bearer app-token"}}; };
+  opts.poll_interval_ms = 60000;
+  opts.relying_party = watcher.get();
+  std::mutex mu;
+  std::vector<std::string> errors;
+  auto rx = iya::SignalsReceiver::New(
+      iya_test_tx_url(tx), [](const std::vector<std::string> &, const iya::SignalEvent &) {}, opts);
+  rx->On("*", [&](const iya::SignalEvent &e) {
+    std::lock_guard<std::mutex> lock(mu);
+    errors.push_back(e.cached_sessions_error);
+  });
+  rx->Start();
+  for (int i = 0; i < 300 && iya_test_tx_polls(tx) < 1; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  SignIn(*signer, "user-a", "N1");
+  std::string subject = "{\"format\":\"iss_sub\",\"iss\":\"" + std::string(iya_test_tx_url(tx)) + "\",\"sub\":\"user-a\"}";
+  char *jti = iya_test_tx_deliver(tx, iya::EventURI("accountDisabled"), subject.c_str(), nullptr, 0);
+  std::string sent = jti;
+  iya_oidc_string_free(jti);
+  int acks = iya_test_tx_ack_count(tx);
+  failing->down = true;
+  rx->PollOnce();
+  failing->down = false;
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    if (errors.empty() || errors.back().empty()) return Fail("the event did not carry the removal error");
+  }
+  if (!Has(backing, signer->SessionStoreKey("N1"))) return Fail("the entry went although the store failed");
+  rx->PollOnce();
+  rx->PollOnce();
+  bool acked = false;
+  for (int i = acks; i < iya_test_tx_ack_count(tx); i++)
+    if (sent == iya_test_tx_ack_at(tx, i)) acked = true;
+  if (!acked) return Fail("the redelivered SET was not acknowledged");
+  if (Has(backing, signer->SessionStoreKey("N1"))) return Fail("the redelivered SET did not remove the entry");
+  rx->Stop();
+  rx.reset();
+  iya_test_tx_free(tx);
   return 0;
 }
 
@@ -731,6 +863,9 @@ int main(int argc, char **argv) {
       {"tc_ProviderAndRotation", ProviderAndRotation},
       {"tc_ProviderUnavailable", ProviderUnavailable},
       {"tc_ReSignInDuringRefresh", ReSignInDuringRefresh},
+      {"tc_IndexCapSignsOutOldest", IndexCapSignsOutOldest},
+      {"tc_IndexFailureFailsSignIn", IndexFailureFailsSignIn},
+      {"tc_SignalNotAckedOnFailure", SignalNotAckedOnFailure},
       {"tc_Lifetimes", Lifetimes},
       {"tc_SignalsRemoveExactly", SignalsRemoveExactly},
       {"tc_Redaction", Redaction},
