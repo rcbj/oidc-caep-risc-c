@@ -123,6 +123,20 @@ std::string ClaimOf(const std::string &claims_json, const char *name) {
   }
 }
 
+// email_verified is exactly true (the JSON boolean, or the string "true"
+// some providers send).
+bool EmailVerified(const std::string &claims_json) {
+  if (claims_json.empty()) return false;
+  try {
+    J claims = Parse(claims_json);
+    if (claims.type != JType::Object) return false;
+    const J *v = claims.find("email_verified");
+    return v && ((v->type == JType::Bool && v->b) || (v->type == JType::String && v->s == "true"));
+  } catch (const std::exception &) {
+    return false;
+  }
+}
+
 }  // namespace
 
 bool operator==(const SessionTokens &a, const SessionTokens &b) {
@@ -399,12 +413,17 @@ bool SessionCache::Cas(const View &v, const std::string &slot, const SessionToke
   return true;
 }
 
-bool SessionCache::Load(const std::string &slot, SessionTokens &entry, SessionTokens &stored, bool touch) {
+bool SessionCache::Load(const std::string &slot, SessionTokens &entry, SessionTokens &stored, bool touch,
+                        bool *kept) {
+  if (kept) *kept = false;
   View v = Snapshot();
   if (!v.store->Get(slot, stored)) return false;
   J plain;
   Decoded decoded = Decode(v, kSessionNs, slot, stored, "", plain);
-  if (decoded == kKept) return false;
+  if (decoded == kKept) {
+    if (kept) *kept = true;
+    return false;
+  }
   if (decoded == kBad || !SessionTokensFromJSON(plain, entry)) {
     // Tampered, malformed, or plaintext where a key is configured: no
     // session, and the entry goes.
@@ -451,7 +470,10 @@ void SessionCache::Insert(const std::string &slot, SessionTokens entry) {
   if (v.settings.index) {
     AddToIndex(v, "sub", entry.subject, slot);
     AddToIndex(v, "sid", ClaimOf(entry.claims_json, "sid"), slot);
-    AddToIndex(v, "email", ToLower(ClaimOf(entry.claims_json, "email")), slot);
+    // An address the provider has not verified names nobody for certain, so
+    // a signal naming it does not reach this session.
+    if (EmailVerified(entry.claims_json))
+      AddToIndex(v, "email", ToLower(ClaimOf(entry.claims_json, "email")), slot);
   }
   v.store->Put(slot, out);
 }
@@ -503,18 +525,22 @@ void SessionCache::AddToIndex(const View &v, const std::string &kind, const std:
       live.push_back(slot);
       added[slot] = now;
     }
+    // Past the cap the oldest leaves the index. Only within one subject is
+    // it signed out, and before the index forgets it, so a session is never
+    // out of a signal's reach. A sid or email index just drops the key: the
+    // session stays reachable through its subject.
     std::vector<std::string> evicted;
     while (live.size() > kIndexMax) {
       evicted.push_back(live.front());
+      added.erase(live.front());
       live.erase(live.begin());
     }
     SessionTokens next;
     if (present && live == slots) return;
-    Encode(v, kIndexNs, index_slot, kIndexType, DocOf(live, &added), next);
-    if (Cas(v, index_slot, present ? &stored : nullptr, &next)) {
+    if (kind == "sub")
       for (const auto &gone : evicted) v.store->Remove(gone);
-      return;
-    }
+    Encode(v, kIndexNs, index_slot, kIndexType, DocOf(live, &added), next);
+    if (Cas(v, index_slot, present ? &stored : nullptr, &next)) return;
   }
   throw OidcError("config", "the session could not be indexed for Shared Signals (the index entry kept changing)");
 }

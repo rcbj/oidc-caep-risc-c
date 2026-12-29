@@ -50,7 +50,10 @@ class SessionCache {
   // is removed and is no session). stored is what the store holds: the
   // version a later Replace or RemoveIf compares against. last_used_at is
   // written back at most once a minute.
-  bool Load(const std::string &slot, SessionTokens &entry, SessionTokens &stored, bool touch = true);
+  // kept (when given) is set when the entry is there but cannot be read here
+  // (a key this process does not have), as opposed to not being there.
+  bool Load(const std::string &slot, SessionTokens &entry, SessionTokens &stored, bool touch = true,
+            bool *kept = nullptr);
   // A new sign-in: created_at and last_used_at now, and the indexes.
   void Insert(const std::string &slot, SessionTokens entry);
   // stored -> entry, compare-and-set. stored is updated when it took.

@@ -223,6 +223,8 @@ std::shared_ptr<CacheKeyProvider> StaticCacheKeyProvider(
 // every cache key made afterwards in OpenSSL's secure heap (Linux: also
 // MADV_DONTDUMP); kHardenNoDumps is Linux only. Throws
 // OidcError("config") naming the step that failed; the others still apply.
+// Call it before starting any thread: setting up the secure heap is not safe
+// while other threads use OpenSSL.
 enum HardenFlags : unsigned {
   kHardenNoDumps = 1,
   kHardenNoCoreFiles = 2,
@@ -412,8 +414,11 @@ struct SignalEvent {
   // when the receiver was built for a relying party.
   size_t cached_sessions_removed = 0;
   // Set when removing them failed (the store or the key provider). The SET is
-  // then not acknowledged, so the transmitter delivers it again.
+  // then not acknowledged, so the transmitter delivers it again, until
+  // Options::removal_retry_sec after the first failure; then it is refused
+  // and the removal is retried locally (cached_sessions_retried_locally).
   std::string cached_sessions_error;
+  bool cached_sessions_retried_locally = false;
 };
 
 class SignalsReceiver {
@@ -442,6 +447,12 @@ class SignalsReceiver {
     // With relying_party set: remove the session token cache entries an event
     // ends (RelyingParty::RemoveSessionsForSignal). Default on.
     bool remove_cached_sessions = true;
+    // How long a SET whose removal keeps failing is left unacknowledged (so
+    // the transmitter delivers it again), counted from its first failure.
+    // After that the SET is refused and the removal is kept on a local list
+    // (at most 10,000; the oldest dropped with a log) that every poll tries
+    // again until it succeeds. Default 900 (15 minutes); 0 refuses at once.
+    int removal_retry_sec = 900;
   };
 
   ~SignalsReceiver();

@@ -2156,7 +2156,12 @@ size_t RelyingParty::RemoveSessionsForSignal(const std::string &event_type, cons
     for (const auto &slot_key : impl_->cache.Indexed("sid", subject.idp_session, index_slot, index_stored)) {
       SessionTokens entry;
       SessionTokens stored;
-      if (impl_->cache.Load(slot_key, entry, stored, false) && !entry.subject.empty()) people.insert(entry.subject);
+      bool kept = false;
+      if (impl_->cache.Load(slot_key, entry, stored, false, &kept) && !entry.subject.empty())
+        people.insert(entry.subject);
+      // There, and not readable here: whose it is is unknown, so this is a
+      // failed removal (the SET is delivered again), never "nobody's".
+      if (kept) throw OidcError("config", "a session the event names could not be read");
     }
     removed += RemoveSessionsOf("sid", subject.idp_session);
     for (const auto &person : people) removed += RemoveSessionsOf("sub", person);

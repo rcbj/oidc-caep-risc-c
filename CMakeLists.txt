@@ -259,6 +259,11 @@ if(TARGET oidc_tests)
     tc_SignalNotAckedOnFailure
     tc_AccountEventEndsEveryTrackedSession
     tc_UnknownKidNotAcked
+    tc_IndexKinds
+    tc_IndexPrunesGone
+    tc_InvalidGrantNewGeneration
+    tc_RemovalRetriedLocally
+    tc_SessionOnlyUnknownKidNotAcked
     tc_Lifetimes
     tc_SignalsRemoveExactly
     tc_Redaction

@@ -12,6 +12,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <mutex>
+#include <deque>
 #include <optional>
 #include <set>
 #include <thread>
@@ -493,6 +494,19 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
   std::thread loop_thread;
   std::vector<std::string> ack;
   std::vector<std::pair<std::string, ErrDoc>> errs;
+  // Removals that failed. first_failure: when each jti's first failed, while
+  // the transmitter is still redelivering it (bounded like the list below).
+  // local_retry: removals the receiver tries again itself on every poll,
+  // after the SET was refused.
+  int removal_retry_sec = 900;
+  static constexpr size_t kLocalRetryMax = 10000;
+  std::map<std::string, double> first_failure;
+  std::deque<std::string> first_failure_order;
+  struct LocalRetry {
+    std::string event;
+    SubjectFields subject;
+  };
+  std::deque<LocalRetry> local_retry;
   std::map<std::string, std::vector<std::function<void(const SignalEvent &)>>> handlers;
   std::shared_ptr<Flight> inflight;
   // One Add or Remove Subject decision per subject at a time (Reconcile).
@@ -741,8 +755,71 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
 
   // True when the SET is done with (acknowledge it); false when it has to be
   // delivered again. Throws when it is refused.
-  bool Handle(const std::string &jti, const std::string &token) {
+  // What became of one SET.
+  enum class Outcome { kAck, kRedeliver, kRefuse };
+
+  // A removal failed for jti: true while the transmitter may still redeliver
+  // it, false once removal_retry_sec has passed since the first failure.
+  bool StillRedelivering(const std::string &jti) {
+    std::lock_guard<std::mutex> lock(mu);
+    double now = NowSec();
+    auto it = first_failure.find(jti);
+    if (it == first_failure.end()) {
+      if (first_failure_order.size() >= kLocalRetryMax) {
+        first_failure.erase(first_failure_order.front());
+        first_failure_order.pop_front();
+      }
+      it = first_failure.emplace(jti, now).first;
+      first_failure_order.push_back(jti);
+    }
+    return now - it->second < removal_retry_sec;
+  }
+
+  void ForgetFailure(const std::string &jti) {
+    std::lock_guard<std::mutex> lock(mu);
+    if (first_failure.erase(jti) == 0) return;
+    first_failure_order.erase(std::remove(first_failure_order.begin(), first_failure_order.end(), jti),
+                              first_failure_order.end());
+  }
+
+  void KeepLocally(const std::string &event, const SubjectFields &subject) {
+    std::lock_guard<std::mutex> lock(mu);
+    if (local_retry.size() >= kLocalRetryMax) {
+      local_retry.pop_front();
+      Note("oidc: error: the local list of session token cache removals to retry is full (10000); the oldest was "
+           "dropped");
+    }
+    local_retry.push_back(LocalRetry{event, subject});
+  }
+
+  // Tries every removal on the local list once; those that fail stay, in
+  // order. Runs at the start of every poll, outside the lock.
+  void RetryLocally() {
+    if (!relying_party) return;
+    std::deque<LocalRetry> now;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      now.swap(local_retry);
+    }
+    std::deque<LocalRetry> failed;
+    for (auto &one : now) {
+      try {
+        relying_party->RemoveSessionsForSignal(one.event, one.subject);
+      } catch (const std::exception &) {
+        // Logged once, when it was put on the list; it stays there.
+        failed.push_back(std::move(one));
+      }
+    }
+    if (failed.empty()) return;
+    std::lock_guard<std::mutex> lock(mu);
+    for (auto &one : local_retry) failed.push_back(std::move(one));
+    while (failed.size() > kLocalRetryMax) failed.pop_front();
+    local_retry.swap(failed);
+  }
+
+  Outcome Handle(const std::string &jti, const std::string &token) {
     bool retry = false;
+    bool refuse = false;
     auto keys_now = Jwks(false);
     J header;
     J payload;
@@ -814,10 +891,19 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
           event.cached_sessions_removed = relying_party->RemoveSessionsForSignal(ev.first, subject);
         } catch (const std::exception &e) {
           event.cached_sessions_error = e.what();
-          retry = true;
-          Note(std::string("oidc: error: the session token cache entries a Shared Signals event ends could not be "
-                           "removed; the SET is not acknowledged, so it is delivered again: ") +
-               e.what());
+          if (StillRedelivering(jti)) {
+            retry = true;
+          } else {
+            // Redelivered for removal_retry_sec already: refuse the SET and
+            // keep trying here, so the transmitter is not asked forever.
+            refuse = true;
+            event.cached_sessions_retried_locally = true;
+            KeepLocally(ev.first, subject);
+            Note(std::string("oidc: error: the session token cache entries a Shared Signals event ends could not be "
+                             "removed for ") +
+                 std::to_string(removal_retry_sec) + " s; the SET is refused and the removal is retried on every "
+                 "poll: " + e.what());
+          }
         }
       }
       if (ends) {
@@ -850,10 +936,17 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
         }
       }
     }
-    return !retry;
+    if (refuse) {
+      ForgetFailure(jti);
+      return Outcome::kRefuse;
+    }
+    if (retry) return Outcome::kRedeliver;
+    ForgetFailure(jti);
+    return Outcome::kAck;
   }
 
   bool PollNow() {
+    RetryLocally();
     std::vector<std::string> ack_now;
     std::vector<std::pair<std::string, ErrDoc>> errs_now;
     J stream_copy;
@@ -898,7 +991,7 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
     if (sets && sets->type == JType::Object) {
       for (const auto &kv : sets->o) {
         std::string token = kv.second.type == JType::String ? kv.second.s : Sprint(&kv.second);
-        bool done = false;
+        Outcome done = Outcome::kAck;
         try {
           done = Handle(kv.first, token);
         } catch (const std::exception &e) {
@@ -912,9 +1005,12 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
           continue;
         }
         // Neither acknowledged nor refused: the transmitter delivers it again.
-        if (!done) continue;
+        if (done == Outcome::kRedeliver) continue;
         std::lock_guard<std::mutex> lock(mu);
-        ack.push_back(kv.first);
+        if (done == Outcome::kRefuse)
+          errs.emplace_back(kv.first, ErrDoc{"invalid_request", "the receiver could not apply the event yet"});
+        else
+          ack.push_back(kv.first);
       }
     }
     return IsExactTrue(answer.doc.type == JType::Object ? answer.doc.find("moreAvailable") : nullptr);
@@ -1158,6 +1254,8 @@ std::unique_ptr<SignalsReceiver> SignalsReceiver::New(
   impl->events_requested = opts.events_requested.empty() ? DefaultRequested() : opts.events_requested;
   impl->relying_party = opts.relying_party;
   impl->remove_cached = opts.remove_cached_sessions;
+  if (opts.removal_retry_sec < 0) throw OidcError("config", "removal_retry_sec must not be negative");
+  impl->removal_retry_sec = opts.removal_retry_sec;
   if (opts.relying_party && opts.remove_cached_sessions) opts.relying_party->IndexSessionsForSignals(true);
   impl->add_subjects = opts.add_subjects;
   if (opts.relying_party) {

@@ -789,6 +789,8 @@ struct Provider {
     payload.set("iat", iya::J::integer(iat));
     payload.set("nonce", iya::J::str(row.nonce));
     payload.set("email", iya::J::str(row.email));
+    // A login hint naming "unverified" signs in with an address the provider has not verified.
+    payload.set("email_verified", iya::J::boolean(row.sub.find("unverified") == std::string::npos));
     payload.set("name", iya::J::str("Demo User"));
     payload.set("preferred_username", iya::J::str(row.sub));
     payload.set("sid", iya::J::str(row.sid));

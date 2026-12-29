@@ -221,7 +221,9 @@ void iya_oidc_index_sessions(iya_oidc_rp *rp, int on);
    IYA_OIDC_HARDEN_NO_DUMPS is prctl(PR_SET_DUMPABLE, 0),
    IYA_OIDC_HARDEN_NO_CORE_FILES is setrlimit(RLIMIT_CORE, 0), and
    IYA_OIDC_HARDEN_LOCK_KEYS holds every cache key made afterwards in
-   OpenSSL's secure heap (locked, guarded, not dumped). NO_DUMPS is Linux only. A failed step is IYA_OIDC_ERR_CONFIG naming it; the others apply. */
+   OpenSSL's secure heap (locked, guarded, not dumped). NO_DUMPS is Linux only. A failed step is IYA_OIDC_ERR_CONFIG naming it; the others apply.
+   Call it before starting any thread: setting up the secure heap is not
+   safe while other threads use OpenSSL. */
 #define IYA_OIDC_HARDEN_NO_DUMPS 1u
 #define IYA_OIDC_HARDEN_NO_CORE_FILES 2u
 #define IYA_OIDC_HARDEN_LOCK_KEYS 4u

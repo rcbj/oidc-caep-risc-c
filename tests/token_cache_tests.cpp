@@ -681,6 +681,239 @@ int UnknownKidNotAcked() {
   return 0;
 }
 
+// Past the cap, only a subject's index signs its oldest session out; a sid
+// or email index just forgets it. An email the provider has not verified is
+// not indexed at all.
+int IndexKinds() {
+  Provider provider;
+  auto rp = iya::RelyingParty::Create(provider.Config(KeysConfig()));
+  auto backing = std::make_shared<Backing>();
+  rp->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  rp->IndexSessionsForSignals(true);
+  iya::SessionTokens tokens;
+  tokens.access_token = "at";
+  tokens.token_type = "Bearer";
+  tokens.has_expires = true;
+  tokens.expires_at = 4102444800;
+  for (int i = 0; i < 257; i++) {
+    tokens.subject = "user-k" + std::to_string(i);
+    tokens.claims_json = "{\"sid\":\"S-shared\",\"email\":\"shared@example.com\",\"email_verified\":true}";
+    rp->PutSession("K-" + std::to_string(i), tokens);
+  }
+  for (int i = 0; i < 257; i++)
+    if (!Has(backing, rp->SessionStoreKey("K-" + std::to_string(i))))
+      return Fail("a sid or email index cap signed a session out");
+  if (rp->RemoveSessionsOf("sub", "user-k0") != 1) return Fail("the subject index lost a session");
+  tokens.subject = "user-u";
+  tokens.claims_json = "{\"email\":\"unverified@example.com\",\"email_verified\":false}";
+  rp->PutSession("U-1", tokens);
+  tokens.subject = "user-v";
+  tokens.claims_json = "{\"email\":\"verified@example.com\",\"email_verified\":true}";
+  rp->PutSession("V-1", tokens);
+  if (rp->RemoveSessionsOf("email", "unverified@example.com") != 0) return Fail("an unverified email was indexed");
+  if (!Has(backing, rp->SessionStoreKey("U-1"))) return Fail("an unverified email's session was removed");
+  if (rp->RemoveSessionsOf("email", "verified@example.com") != 1) return Fail("a verified email was not indexed");
+  return 0;
+}
+
+// An index write drops the sessions that are gone (here: removed from the
+// store behind the index's back, and older than the grace period).
+int IndexPrunesGone() {
+  Provider provider;
+  auto rp = iya::RelyingParty::Create(provider.Config());
+  auto backing = std::make_shared<Backing>();
+  rp->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  rp->IndexSessionsForSignals(true);
+  iya::SessionTokens tokens;
+  tokens.access_token = "at";
+  tokens.token_type = "Bearer";
+  tokens.subject = "user-p";
+  tokens.has_expires = true;
+  tokens.expires_at = 4102444800;
+  rp->PutSession("P-1", tokens);
+  rp->PutSession("P-2", tokens);
+  std::string p1 = rp->SessionStoreKey("P-1");
+  std::string p2 = rp->SessionStoreKey("P-2");
+  std::string index_key;
+  {
+    std::lock_guard<std::mutex> lock(backing->mu);
+    backing->entries.erase(p1);
+    for (auto &kv : backing->entries) {
+      if (kv.first.compare(0, 2, "i.") != 0) continue;
+      index_key = kv.first;
+      // Both added long ago, so neither is inside the grace period.
+      kv.second.claims_json = "{\"sessions\":[\"" + p1 + "\",\"" + p2 + "\"],\"added\":{\"" + p1 + "\":1,\"" + p2 +
+                              "\":1}}";
+    }
+  }
+  if (index_key.empty()) return Fail("no plaintext index entry");
+  rp->PutSession("P-3", tokens);
+  std::string doc;
+  {
+    std::lock_guard<std::mutex> lock(backing->mu);
+    doc = backing->entries[index_key].claims_json;
+  }
+  if (doc.find(p1) != std::string::npos) return Fail("the gone session stayed in the index: " + doc);
+  if (doc.find(p2) == std::string::npos || doc.find(rp->SessionStoreKey("P-3")) == std::string::npos)
+    return Fail("a live session left the index: " + doc);
+  return 0;
+}
+
+// The second Get of one key after it is armed runs a hook first: the re-read
+// after a refresh answered invalid_grant.
+class SecondGetStore : public SharedStore {
+ public:
+  using SharedStore::SharedStore;
+  std::string key;
+  std::function<void()> hook;
+  int seen = 0;
+  bool Get(const std::string &id, iya::SessionTokens &out) override {
+    if (hook && id == key && ++seen == 2) {
+      auto run = std::move(hook);
+      hook = nullptr;
+      run();
+    }
+    return SharedStore::Get(id, out);
+  }
+};
+
+// A refresh answered invalid_grant, and meanwhile another process signed
+// the session id in afresh (a new generation): the re-read does not take
+// that sign-in's tokens as this refresh's, and leaves it in place.
+int InvalidGrantNewGeneration() {
+  Provider provider;
+  std::string config = provider.Config(KeysConfig());
+  auto one = iya::RelyingParty::Create(config);
+  auto two = iya::RelyingParty::Create(config);
+  auto backing = std::make_shared<Backing>();
+  auto store = std::make_shared<SecondGetStore>(backing, true);
+  one->SetSessionStore(store);
+  two->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  iya_test_provider_set_expires_in(provider.stub, 20);
+  SignIn(*one, "user-1", "G2");
+  iya_test_provider_set_expires_in(provider.stub, 300);
+  iya_test_provider_revoke_refresh(provider.stub);
+  iya::Login second;
+  store->key = one->SessionStoreKey("G2");
+  store->hook = [&] {
+    two->RemoveSession("G2");
+    second = SignIn(*two, "user-2", "G2");
+  };
+  bool refused = false;
+  try {
+    one->SessionAccessToken("G2");
+  } catch (const iya::OidcError &) {
+    refused = true;
+  }
+  if (second.access_token.empty()) return Fail("the interleaving did not run");
+  if (!refused) return Fail("a refresh that failed took another sign-in's tokens");
+  if (two->SessionAccessToken("G2").access_token != second.access_token) return Fail("the new sign-in was removed");
+  return 0;
+}
+
+// A removal that keeps failing is redelivered only until removal_retry_sec
+// (0 here): then the SET is refused, and every poll retries the removal
+// locally until it succeeds.
+int RemovalRetriedLocally() {
+  Provider provider;
+  iya_test_tx *tx = iya_test_tx_start();
+  std::string config = provider.Config(KeysConfig());
+  auto signer = iya::RelyingParty::Create(config);
+  auto watcher = iya::RelyingParty::Create(config);
+  auto backing = std::make_shared<Backing>();
+  signer->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  auto failing = std::make_shared<FailingStore>(backing, true);
+  watcher->SetSessionStore(failing);
+  signer->IndexSessionsForSignals(true);
+  iya::SignalsReceiver::Options opts;
+  opts.headers = [] { return std::map<std::string, std::string>{{"Authorization", "Bearer app-token"}}; };
+  opts.poll_interval_ms = 60000;
+  opts.relying_party = watcher.get();
+  opts.removal_retry_sec = 0;
+  std::atomic<int> local{0};
+  auto rx = iya::SignalsReceiver::New(
+      iya_test_tx_url(tx), [](const std::vector<std::string> &, const iya::SignalEvent &) {}, opts);
+  rx->On("*", [&](const iya::SignalEvent &e) {
+    if (e.cached_sessions_retried_locally) local++;
+  });
+  rx->Start();
+  for (int i = 0; i < 300 && iya_test_tx_polls(tx) < 1; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  SignIn(*signer, "user-a", "L1");
+  std::string subject = "{\"format\":\"iss_sub\",\"iss\":\"" + std::string(iya_test_tx_url(tx)) + "\",\"sub\":\"user-a\"}";
+  char *jti = iya_test_tx_deliver(tx, iya::EventURI("accountDisabled"), subject.c_str(), nullptr, 0);
+  std::string sent = jti;
+  iya_oidc_string_free(jti);
+  int acks = iya_test_tx_ack_count(tx);
+  failing->down = true;
+  rx->PollOnce();
+  rx->PollOnce();
+  if (local != 1) return Fail("the event was not marked as retried locally");
+  if (std::string(iya_test_tx_err(tx, sent.c_str())).empty()) return Fail("the SET was not refused");
+  for (int i = acks; i < iya_test_tx_ack_count(tx); i++)
+    if (sent == iya_test_tx_ack_at(tx, i)) return Fail("a SET whose removal failed was acknowledged");
+  if (!Has(backing, signer->SessionStoreKey("L1"))) return Fail("the entry went although the store failed");
+  failing->down = false;
+  rx->PollOnce();
+  if (Has(backing, signer->SessionStoreKey("L1"))) return Fail("the local retry did not remove the entry");
+  if (local != 1) return Fail("the SET was handled again");
+  rx->Stop();
+  rx.reset();
+  iya_test_tx_free(tx);
+  return 0;
+}
+
+// An account-wide event naming only a session: a session under a key this
+// process does not have makes the removal fail (the SET is not
+// acknowledged), never "nobody's".
+int SessionOnlyUnknownKidNotAcked() {
+  Provider provider;
+  iya_test_tx *tx = iya_test_tx_start();
+  auto old_signer = iya::RelyingParty::Create(provider.Config());
+  auto new_signer = iya::RelyingParty::Create(provider.Config());
+  auto watcher = iya::RelyingParty::Create(provider.Config());
+  auto backing = std::make_shared<Backing>();
+  old_signer->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  new_signer->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  watcher->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  old_signer->SetCacheKeyProvider(iya::StaticCacheKeyProvider({{"k1", Key('1')}}, Key('x')));
+  new_signer->SetCacheKeyProvider(iya::StaticCacheKeyProvider({{"k2", Key('2')}, {"k1", Key('1')}}, Key('x')));
+  watcher->SetCacheKeyProvider(iya::StaticCacheKeyProvider({{"k2", Key('2')}}, Key('x')));
+  old_signer->IndexSessionsForSignals(true);
+  new_signer->IndexSessionsForSignals(true);
+  iya::SessionTokens tokens;
+  tokens.access_token = "at";
+  tokens.token_type = "Bearer";
+  tokens.has_expires = true;
+  tokens.expires_at = 4102444800;
+  tokens.subject = "user-old";
+  tokens.claims_json = "{\"sid\":\"S-1\"}";
+  old_signer->PutSession("O-1", tokens);
+  tokens.subject = "user-new";
+  new_signer->PutSession("N-1", tokens);
+  iya::SignalsReceiver::Options opts;
+  opts.headers = [] { return std::map<std::string, std::string>{{"Authorization", "Bearer app-token"}}; };
+  opts.poll_interval_ms = 60000;
+  opts.relying_party = watcher.get();
+  auto rx = iya::SignalsReceiver::New(
+      iya_test_tx_url(tx), [](const std::vector<std::string> &, const iya::SignalEvent &) {}, opts);
+  rx->Start();
+  for (int i = 0; i < 300 && iya_test_tx_polls(tx) < 1; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  std::string subject = "{\"format\":\"complex\",\"session\":{\"format\":\"opaque\",\"id\":\"S-1\"}}";
+  char *jti = iya_test_tx_deliver(tx, iya::EventURI("credentialCompromise"), subject.c_str(), nullptr, 0);
+  std::string sent = jti;
+  iya_oidc_string_free(jti);
+  int acks = iya_test_tx_ack_count(tx);
+  rx->PollOnce();
+  rx->PollOnce();
+  for (int i = acks; i < iya_test_tx_ack_count(tx); i++)
+    if (sent == iya_test_tx_ack_at(tx, i)) return Fail("a SET naming an unreadable session was acknowledged");
+  if (!Has(backing, old_signer->SessionStoreKey("O-1"))) return Fail("the unreadable entry went");
+  rx->Stop();
+  rx.reset();
+  iya_test_tx_free(tx);
+  return 0;
+}
+
 // idleTimeoutSec and absoluteLifetimeSec at the read; 0 turns one off; the
 // read writes lastUsedAt back.
 int Lifetimes() {
@@ -975,6 +1208,11 @@ int main(int argc, char **argv) {
       {"tc_SignalNotAckedOnFailure", SignalNotAckedOnFailure},
       {"tc_AccountEventEndsEveryTrackedSession", AccountEventEndsEveryTrackedSession},
       {"tc_UnknownKidNotAcked", UnknownKidNotAcked},
+      {"tc_IndexKinds", IndexKinds},
+      {"tc_IndexPrunesGone", IndexPrunesGone},
+      {"tc_InvalidGrantNewGeneration", InvalidGrantNewGeneration},
+      {"tc_RemovalRetriedLocally", RemovalRetriedLocally},
+      {"tc_SessionOnlyUnknownKidNotAcked", SessionOnlyUnknownKidNotAcked},
       {"tc_Lifetimes", Lifetimes},
       {"tc_SignalsRemoveExactly", SignalsRemoveExactly},
       {"tc_Redaction", Redaction},
