@@ -23,10 +23,11 @@
 #include "json.hpp"
 #include "util.hpp"
 
-#ifdef IYA_OIDC_HAS_PEP
-#include "pep_wire.hpp"
 #include "session_cache.hpp"
 #include "token_cache.hpp"
+
+#ifdef IYA_OIDC_HAS_PEP
+#include "pep_wire.hpp"
 #else
 namespace iya {
 // This build has no embedded PEP (IYA_OIDC_PEP=OFF): a relying party never
