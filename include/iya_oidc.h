@@ -167,6 +167,65 @@ typedef struct iya_oidc_session_store {
 } iya_oidc_session_store;
 int iya_oidc_set_session_store(iya_oidc_rp *rp, const iya_oidc_session_store *store, iya_oidc_error *err);
 
+/* The session token cache's security (docs/token-cache.md). session_id, as a
+   store callback receives it, is not the application's identifier but a hash
+   of it (iya_oidc_session_store_key); upgrading from a version that keyed the
+   store by the identifier signs every session in a persistent store in once
+   more. With a key provider, tokens_json is the encrypted envelope
+   {"v":1,"kid":...,"nonce":...,"ct":...}; without one, an application store
+   keeps the JSON object above (with created_at and last_used_at) and the
+   library prints one warning. The in-memory store always encrypts, under a
+   random key made for it. */
+
+/* iya_oidc_set_session_store with an atomic compare-and-set: when the entry
+   under session_id is expected_json (NULL: there is none), replace it with
+   next_json (NULL: remove it), and return 1; return 0 when it was something
+   else. Without it the library reads, compares and writes, which is not
+   atomic between processes. */
+typedef int (*iya_oidc_session_cas_fn)(void *user, const char *session_id, const char *expected_json,
+                                       const char *next_json);
+int iya_oidc_set_session_store_cas(iya_oidc_rp *rp, const iya_oidc_session_store *store,
+                                   iya_oidc_session_cas_fn compare_and_set, iya_oidc_error *err);
+
+/* Keys for a store the application supplies (off by default). current writes
+   the key id (1 to 64 of A-Z a-z 0-9 . _ -, NUL-terminated, at most 64 bytes)
+   into kid and 32 bytes into key, and returns 1. by_id writes the 32 bytes of
+   the key kid names and returns 1, or returns 0 when it is unknown. index_key
+   writes 32 bytes that stay the same across rotations and returns 1. The
+   library wipes every buffer it passed. The callbacks may be called from
+   several threads at once. NULL removes the provider. tokenCache.keys in the
+   configuration is the same with fixed keys. */
+typedef struct iya_oidc_cache_keys {
+  void *user;
+  int (*current)(void *user, char kid[65], unsigned char key[32]);
+  int (*by_id)(void *user, const char *kid, unsigned char key[32]);
+  int (*index_key)(void *user, unsigned char key[32]);
+} iya_oidc_cache_keys;
+int iya_oidc_set_cache_keys(iya_oidc_rp *rp, const iya_oidc_cache_keys *keys, iya_oidc_error *err);
+
+/* The key the store holds session_id under, freed with iya_oidc_string_free. */
+char *iya_oidc_session_store_key(iya_oidc_rp *rp, const char *session_id);
+
+/* Removes every cached session of a subject (kind "sub"), a provider session
+   ("sid") or an email address ("email") through the store, so every process
+   sharing it sees the removal; *removed (may be NULL) is how many. The
+   indexes this reads are written once a receiver is made for rp, or with
+   tokenCache.sharedSignalsIndex, or after iya_oidc_index_sessions(rp, 1). */
+int iya_oidc_sessions_remove_of(iya_oidc_rp *rp, const char *kind, const char *value, size_t *removed,
+                                iya_oidc_error *err);
+void iya_oidc_index_sessions(iya_oidc_rp *rp, int on);
+
+/* Opt-in process hardening; the library never calls it. Flags (or'ed):
+   IYA_OIDC_HARDEN_NO_DUMPS is prctl(PR_SET_DUMPABLE, 0),
+   IYA_OIDC_HARDEN_NO_CORE_FILES is setrlimit(RLIMIT_CORE, 0), and
+   IYA_OIDC_HARDEN_LOCK_KEYS locks every cache key made afterwards into memory
+   (mlock). A failed step is IYA_OIDC_ERR_CONFIG naming it; the others apply. */
+#define IYA_OIDC_HARDEN_NO_DUMPS 1u
+#define IYA_OIDC_HARDEN_NO_CORE_FILES 2u
+#define IYA_OIDC_HARDEN_LOCK_KEYS 4u
+#define IYA_OIDC_HARDEN_ALL 7u
+int iya_oidc_harden_process(unsigned flags, iya_oidc_error *err);
+
 /* A request to a resource server with an access token from this relying party:
    Authorization Bearer, or DPoP with a proof bound to the token (ath) and one
    retry when the server asks for a DPoP nonce. body and content_type may be NULL.

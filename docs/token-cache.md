@@ -1,0 +1,112 @@
+---
+title: The session token cache
+---
+
+<!--
+SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
+SPDX-License-Identifier: MIT
+-->
+
+# The session token cache
+
+`Complete` keeps the tokens of a sign-in (access token, refresh token, ID token, claims) in the session token cache, and `SessionAccessToken`, `DecideSession` and the Shared Signals receiver read it. Nothing that was cached before is dropped; what changed is how it is kept. Every default below needs nothing outside the library and OpenSSL: no key service, no store, no transmitter, no extra configuration key. A configuration that worked before works unchanged.
+
+## Defaults
+
+| Feature | Default | Turned on or changed by |
+|---|---|---|
+| Encryption of the library's in-memory store (`MemorySessionStore`) | **On**, under a random 32-byte key the store makes when it is built and holds only in memory | — (always on) |
+| Hashed store keys | **On**: HMAC-SHA-256 under the provider's index key, SHA-256 without a provider | — (always on) |
+| Encryption of a store the application supplies | **Off**: entries are kept as before, unencrypted, and the library prints one warning to stderr | `tokenCache.keys` + `tokenCache.indexKey`, `SetCacheKeyProvider`, `iya_oidc_set_cache_keys` |
+| Idle timeout | **24 hours** (`86400`) | `tokenCache.idleTimeoutSec`; `0` turns it off |
+| Absolute lifetime | **30 days** (`2592000`) | `tokenCache.absoluteLifetimeSec`; `0` turns it off |
+| One refresh per session in the process; compare-and-set write-back | **On**; the built-in store has compare-and-set | `SessionStore::CompareAndSet`, `iya_oidc_set_session_store_cas` for an application store |
+| Removal on Shared Signals events | **On once a receiver is built for the relying party** (`SignalsOptionsFor`, `iya_oidc_receiver_new_for_rp`, `iya_oidc_receiver_create` with `rp`); no receiver, nothing changes | `SignalsReceiver::Options::remove_cached_sessions` (`false` turns it off); `tokenCache.sharedSignalsIndex` for processes that sign people in without a receiver |
+| DPoP | **Unchanged**: `dpop` stays `auto` (used when the provider advertises it) | `dpop`: `auto`, `always`, `never` |
+| Redaction | **On** | — |
+| Wiping keys and decrypted entries | **On** (`OPENSSL_cleanse`) | — |
+| Process hardening (no core dumps, locked key pages) | **Off**; the library never calls it | `HardenProcess`, `iya_oidc_harden_process` |
+
+## Encrypted entries
+
+Every entry the relying party writes under a key is an envelope, `{"v":1,"kid":"…","nonce":"…","ct":"…"}`: AES-256-GCM (OpenSSL EVP) of the entry's JSON, a fresh random 12-byte nonce per write, the 16-byte tag at the end of `ct` (both base64url). The additional authenticated data is the length-prefixed (4-byte big-endian) UTF-8 of `iya-token-cache/v1`, the store namespace (`oidc-session`, or `oidc-session-index` for an index entry), the hashed store key and the `kid`, so an entry cannot be moved to another key, another namespace or another key id.
+
+A `SessionStore` (C++) receives an envelope as a `SessionTokens` whose `token_type` is `iya::kSealedSessionType` (`iya-token-cache/v1`) and whose `access_token` is the envelope; every other member is empty. A store that keeps every member as it was given keeps it. A C store (`iya_oidc_session_store`) receives the envelope itself as `tokens_json`.
+
+When a key is configured, an entry that does not decrypt or authenticate — tampered, written under a key that is no longer offered, or a plaintext entry from before the key was set — is no session: the read finds nothing, the person signs in again, and the entry is removed. It is never an error the application has to handle.
+
+## Key providers
+
+The in-memory store needs none: it makes its own random key and index key, never exported and never logged. Two relying parties that share one `MemorySessionStore` object share its key.
+
+A store the application supplies (Redis, SQL, anything shared or persistent) is encrypted only once the application supplies a provider:
+
+```json
+"tokenCache": {
+  "keys": [
+    { "kid": "2027-01", "key": "env:TOKEN_CACHE_KEY_2027_01" },
+    { "kid": "2026-12", "key": "file:keys/token-cache-2026-12" }
+  ],
+  "indexKey": "env:TOKEN_CACHE_INDEX_KEY"
+}
+```
+
+Each `key` and `indexKey` is 32 bytes in base64url, inline, `env:NAME` or `file:path`. The first key is current: new entries are written under it, and an entry is read under the key its `kid` names, so entries written before a rotation stay readable until they expire. Retire a key by removing it from the list; its entries then sign in again. `indexKey` must not change across rotations (changing it changes every store key, so every session signs in once more). A bad key, a short one, or an id outside `A-Z a-z 0-9 . _ -` (1 to 64) is refused at load, and the refusal never prints the key.
+
+From code: `iya::StaticCacheKeyProvider({{kid, 32 bytes}, …}, index_key)`, or your own `iya::CacheKeyProvider` (`Current`, `ById`, `IndexKey`) over a key-management service, passed to `RelyingParty::SetCacheKeyProvider`. In C, `iya_oidc_set_cache_keys` takes the three callbacks (`current`, `by_id`, `index_key`); the library wipes every buffer it passes them. A key-management service is never a dependency of the library: it is only a callback the application provides.
+
+## Hashed store keys
+
+A store is never given the session identifier. The key of an entry is `s.` and the base64url of HMAC-SHA-256(index key, `oidc-session` NUL session id), or of SHA-256 of the same without a provider; an index entry's is `i.` and the same over `oidc-session-index` and the indexed value. `RelyingParty::SessionStoreKey` (`iya_oidc_session_store_key`) returns it, for an application that inspects its own store.
+
+**Upgrading changes the store keys**, so every session held in a persistent store signs in once more after the upgrade.
+
+## Lifetimes
+
+Every entry carries `created_at` and `last_used_at`. At every read, an entry idle for `tokenCache.idleTimeoutSec` (default 86400, 24 hours) or older than `tokenCache.absoluteLifetimeSec` (default 2592000, 30 days) is removed and is no session; `0` turns that one check off. `last_used_at` is written back at most once a minute, by compare-and-set, so reads stay cheap. There are no timers. The access token's own expiry still decides when it is refreshed (30 seconds before).
+
+## Refresh
+
+One refresh per session runs in the process; other callers wait for its result. The new tokens are written by compare-and-set against the version that was read, so:
+
+- a sign-out (`RemoveSession`) or a Shared Signals removal while the refresh ran wins, in this process or in any other sharing the store: the entry is not brought back;
+- if the provider answers `invalid_grant` and the store meanwhile holds a different refresh token (another process rotated it first), its tokens are used; otherwise the entry is removed and the person signs in again;
+- if only `last_used_at` moved, the write is tried again against what is there.
+
+`SessionStore::CompareAndSet` (and the C `iya_oidc_set_session_store_cas`) is optional for an application store. Without it the library reads, compares and writes, which is not atomic between processes: two processes can then both refresh, and one write can overwrite the other's. Provide it for a store several processes share.
+
+## Revocation on Shared Signals
+
+A receiver built for a relying party removes the cache entries an event ends, through the store and its indexes (subject, provider `sid`, email), so every process sharing the store sees it:
+
+| Event | Removes |
+|---|---|
+| CAEP `session-revoked` | the sessions of the provider session it names (`sid`); with no session in the subject, every session of the subject |
+| CAEP `credential-change`, `token-claims-change` | every session of the subject (the next request signs in again) |
+| RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise`, `identifier-changed` | every session of the subject |
+
+The subject is matched on its `sub` (`iss_sub`, or the user of a complex subject) and on its email (`email` format, case-insensitive). Anything the receiver did before (`on_end` for tracked sessions, the handlers) still happens. `SignalEvent::cached_sessions_removed` is the number of entries the event removed. `RelyingParty::RemoveSessionsOf("sub" | "sid" | "email", value)` (`iya_oidc_sessions_remove_of`) does the same on demand.
+
+The indexes are written once a receiver is built for the relying party. In a deployment where the processes that sign people in do not run the receiver, set `tokenCache.sharedSignalsIndex: true` (or call `IndexSessionsForSignals(true)`) in those processes. With no receiver and no switch, no index entry is written and the store holds exactly one entry per session, as before. An index entry keeps the store keys of at most 256 sessions (the oldest go first); a key whose session already ended is harmless.
+
+## Redaction
+
+`operator<<` of `Login`, `Access`, `SessionTokens` and `Transaction` prints `<redacted>` for every token, refresh token, ID token, session handle, state, nonce and code verifier. No error message names a session handle, a token, a client secret or a cache key, and the configuration's refusals never print a key.
+
+## Wiping, and the opt-in hardening
+
+Cache keys are held in buffers that are wiped with `OPENSSL_cleanse` when they are released, and so is every decrypted entry, every plaintext the library sealed, and every key buffer passed to or from a provider. A `std::string` the application receives (a token in `Access`) is the application's to wipe.
+
+`iya::HardenProcess(flags)` (`iya_oidc_harden_process`) is for the application to call, once, at start; the library never calls it, because it changes the whole process:
+
+| Flag | Effect |
+|---|---|
+| `kHardenNoDumps` (`IYA_OIDC_HARDEN_NO_DUMPS`) | `prctl(PR_SET_DUMPABLE, 0)`: no core dump, and no `ptrace` attach by the same user |
+| `kHardenNoCoreFiles` (`IYA_OIDC_HARDEN_NO_CORE_FILES`) | `setrlimit(RLIMIT_CORE, 0)` |
+| `kHardenLockKeys` (`IYA_OIDC_HARDEN_LOCK_KEYS`) | every cache key made afterwards is locked into memory (`mlock`), so it is never swapped out |
+
+A step that fails is reported (`OidcError("config")` / `IYA_OIDC_ERR_CONFIG`) and the others still apply.
+
+## Tests
+
+`tests/token_cache_tests.cpp` (`tc_*`): the envelope (fresh nonces; a changed ciphertext, slot, namespace, key id or key fails), the memory store's encrypted entries, an application store without keys (the default path with every opt-in off), a provider with rotation, a retired key, a tampered and a legacy plaintext entry, the lifetimes and `0`, each Shared Signals event across two relying parties over one backing store (exactly the named sessions go), redaction, and the hardening helper; and, with barrier-started threads over many rounds, refreshes from two processes at once (with and without compare-and-set), a sign-out and a revocation racing a refresh, and revocations under load. `TestTokenCacheCApi` covers the C functions. The Docker test stage runs them again under ThreadSanitizer.

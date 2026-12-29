@@ -1,0 +1,655 @@
+// SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
+// SPDX-License-Identifier: MIT
+
+// The session token cache's security (docs/token-cache.md): the envelope,
+// encrypted entries in the memory store, hashed store keys, key providers and
+// rotation, lifetimes, removal on Shared Signals across two relying parties
+// over one backing store, compare-and-set refreshes racing sign-outs and
+// revocations, redaction and the opt-in hardening. ctest runs each case by
+// name (tc_*); the Docker test stage also runs them under ThreadSanitizer.
+
+#include "iya/oidc.hpp"
+#include "iya_oidc.h"
+#include "stub.h"
+
+#include <signal.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "token_cache.hpp"
+
+namespace {
+
+namespace tc = iya::tokencache;
+
+int Fail(const std::string &why) {
+  std::fprintf(stderr, "FAIL: %s\n", why.c_str());
+  return 1;
+}
+
+// Releases every waiting thread at once.
+class Barrier {
+ public:
+  explicit Barrier(int n) : n_(n) {}
+  void Wait() {
+    std::unique_lock<std::mutex> lock(mu_);
+    int round = round_;
+    if (++waiting_ == n_) {
+      waiting_ = 0;
+      round_++;
+      cv_.notify_all();
+      return;
+    }
+    cv_.wait(lock, [&] { return round_ != round; });
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  int n_;
+  int waiting_ = 0;
+  int round_ = 0;
+};
+
+void Together(int n, const std::function<void(int)> &fn) {
+  Barrier start(n);
+  std::vector<std::thread> threads;
+  for (int i = 0; i < n; i++)
+    threads.emplace_back([&, i] {
+      start.Wait();
+      fn(i);
+    });
+  for (auto &t : threads) t.join();
+}
+
+std::string Dec(const std::string &in) {
+  std::string out;
+  for (size_t n = 0; n < in.size(); n++) {
+    if (in[n] == '+') {
+      out.push_back(' ');
+    } else if (in[n] == '%' && n + 2 < in.size()) {
+      out.push_back(static_cast<char>(std::stoi(in.substr(n + 1, 2), nullptr, 16)));
+      n += 2;
+    } else {
+      out.push_back(in[n]);
+    }
+  }
+  return out;
+}
+
+std::map<std::string, std::string> QueryOf(const std::string &url) {
+  std::map<std::string, std::string> out;
+  auto q = url.find('?');
+  if (q == std::string::npos) return out;
+  std::string s = url.substr(q + 1);
+  size_t i = 0;
+  while (i < s.size()) {
+    auto amp = s.find('&', i);
+    std::string part = s.substr(i, amp == std::string::npos ? std::string::npos : amp - i);
+    auto eq = part.find('=');
+    out[Dec(part.substr(0, eq))] = eq == std::string::npos ? "" : Dec(part.substr(eq + 1));
+    if (amp == std::string::npos) break;
+    i = amp + 1;
+  }
+  return out;
+}
+
+iya::Login SignIn(iya::RelyingParty &rp, const std::string &who, const std::string &session_id) {
+  iya::AuthorizeOptions opts;
+  opts.login_hint = who;
+  iya::Transaction txn = rp.Authorize(opts);
+  int status = 0;
+  char location[8192] = {0};
+  if (iya_test_manual(txn.url.c_str(), &status, location, sizeof location) != 0 || !location[0])
+    throw std::runtime_error("the provider did not redirect");
+  return rp.Complete(QueryOf(location), txn, session_id);
+}
+
+struct Provider {
+  iya_test_provider *stub = iya_test_provider_start();
+  ~Provider() { iya_test_provider_free(stub); }
+  std::string Config(const std::string &overrides = "") {
+    char *raw = iya_test_provider_config(stub, overrides.empty() ? nullptr : overrides.c_str());
+    std::string config = raw;
+    iya_oidc_string_free(raw);
+    return config;
+  }
+  int Note(const char *name) { return std::atoi(iya_test_provider_note(stub, name)); }
+};
+
+std::string Key(char fill) { return std::string(32, fill); }
+
+// tokenCache with fixed keys, every relying party of one "deployment".
+std::string KeysConfig(const std::string &extra = "") {
+  std::string k1 = tc::B64Url(Key('1'));
+  std::string ix = tc::B64Url(Key('x'));
+  return "{\"tokenCache\":{\"keys\":[{\"kid\":\"k1\",\"key\":\"" + k1 + "\"}],\"indexKey\":\"" + ix + "\"" + extra +
+         "}}";
+}
+
+// One backing map that several SessionStore objects (one per "process")
+// share, with or without compare-and-set.
+struct Backing {
+  std::mutex mu;
+  std::map<std::string, iya::SessionTokens> entries;
+  std::set<std::string> keys_seen;
+};
+
+class SharedStore : public iya::SessionStore {
+ public:
+  SharedStore(std::shared_ptr<Backing> b, bool cas) : b_(std::move(b)), cas_(cas) {}
+  bool Get(const std::string &id, iya::SessionTokens &out) override {
+    std::lock_guard<std::mutex> lock(b_->mu);
+    b_->keys_seen.insert(id);
+    auto it = b_->entries.find(id);
+    if (it == b_->entries.end()) return false;
+    out = it->second;
+    return true;
+  }
+  void Put(const std::string &id, const iya::SessionTokens &tokens) override {
+    std::lock_guard<std::mutex> lock(b_->mu);
+    b_->keys_seen.insert(id);
+    b_->entries[id] = tokens;
+  }
+  void Remove(const std::string &id) override {
+    std::lock_guard<std::mutex> lock(b_->mu);
+    b_->entries.erase(id);
+  }
+  int CompareAndSet(const std::string &id, const iya::SessionTokens *expected,
+                    const iya::SessionTokens *next) override {
+    if (!cas_) return -1;
+    std::lock_guard<std::mutex> lock(b_->mu);
+    auto it = b_->entries.find(id);
+    bool present = it != b_->entries.end();
+    if (expected ? (!present || it->second != *expected) : present) return 0;
+    if (next) b_->entries[id] = *next;
+    else b_->entries.erase(id);
+    return 1;
+  }
+
+ private:
+  std::shared_ptr<Backing> b_;
+  bool cas_;
+};
+
+bool Has(const std::shared_ptr<Backing> &b, const std::string &key) {
+  std::lock_guard<std::mutex> lock(b->mu);
+  return b->entries.count(key) != 0;
+}
+
+bool Signed(iya::RelyingParty &rp, const std::string &id) {
+  try {
+    rp.SessionAccessToken(id);
+    return true;
+  } catch (const iya::OidcError &) {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+
+// Seal and Open: a fresh nonce every time; any change to the ciphertext, the
+// slot, the namespace or the key id, or a different key, fails.
+int EnvelopeRoundTrip() {
+  tc::SecretKey key(Key('a'));
+  std::string one = tc::Seal(key, "k1", "ns", "slot", "plain text");
+  std::string two = tc::Seal(key, "k1", "ns", "slot", "plain text");
+  if (one == two) return Fail("two writes used the same nonce");
+  if (one.find("plain") != std::string::npos) return Fail("the plaintext shows");
+  std::string out;
+  if (!tc::Open(key, "ns", "slot", one, out) || out != "plain text") return Fail("round trip");
+  if (tc::Open(key, "ns", "other", one, out)) return Fail("opened under another slot");
+  if (tc::Open(key, "other", "slot", one, out)) return Fail("opened under another namespace");
+  if (tc::Open(tc::SecretKey(Key('b')), "ns", "slot", one, out)) return Fail("opened under another key");
+  std::string renamed = one;
+  renamed.replace(renamed.find("\"k1\""), 4, "\"k2\"");
+  if (tc::Open(key, "ns", "slot", renamed, out)) return Fail("opened with another kid");
+  std::string flipped = one;
+  size_t ct = flipped.find("\"ct\":\"") + 7;
+  flipped[ct] = flipped[ct] == 'A' ? 'B' : 'A';
+  if (tc::Open(key, "ns", "slot", flipped, out)) return Fail("opened a changed ciphertext");
+  if (tc::Open(key, "ns", "slot", "{\"access_token\":\"x\"}", out)) return Fail("opened plaintext");
+  std::string kid;
+  if (!tc::EnvelopeKid(one, kid) || kid != "k1") return Fail("kid");
+  if (tc::SlotKey(nullptr, "ns", "a") == tc::SlotKey(&key, "ns", "a")) return Fail("hmac equals sha-256");
+  if (tc::SlotKey(&key, "ns", "a") != tc::SlotKey(&key, "ns", "a")) return Fail("slot key not stable");
+  if (tc::SlotKey(&key, "ns", "a") == tc::SlotKey(&key, "ns2", "a")) return Fail("namespace not in the slot key");
+  return 0;
+}
+
+// The default: the memory store holds the entry encrypted, under a hashed
+// key; nothing about the session id or the tokens is in it.
+int MemoryStoreEncrypts() {
+  Provider provider;
+  auto rp = iya::RelyingParty::Create(provider.Config());
+  auto store = std::make_shared<iya::MemorySessionStore>();
+  rp->SetSessionStore(store);
+  iya::Login login = SignIn(*rp, "user-1", "S-handle-1");
+  std::string key = rp->SessionStoreKey("S-handle-1");
+  if (key.find("S-handle-1") != std::string::npos) return Fail("the store key holds the id");
+  iya::SessionTokens raw;
+  if (store->Get("S-handle-1", raw)) return Fail("the store is keyed by the raw id");
+  if (!store->Get(key, raw)) return Fail("no entry under the store key");
+  if (raw.token_type != iya::kSealedSessionType) return Fail("the entry is not encrypted");
+  for (const auto &secret : {login.access_token, login.refresh_token, login.id_token, std::string("user-1@example")})
+    if (!secret.empty() && raw.access_token.find(secret) != std::string::npos) return Fail("a token shows in the entry");
+  if (!raw.refresh_token.empty() || !raw.id_token.empty() || !raw.claims_json.empty()) return Fail("plaintext members");
+  if (rp->SessionAccessToken("S-handle-1").access_token != login.access_token) return Fail("read back");
+  // Two relying parties over one memory store share its key.
+  auto rp2 = iya::RelyingParty::Create(provider.Config());
+  rp2->SetSessionStore(store);
+  if (rp2->SessionAccessToken("S-handle-1").access_token != login.access_token) return Fail("shared memory store");
+  return 0;
+}
+
+// An application store without a provider: entries as before (plaintext),
+// under hashed keys, and everything works (the opt-in stays off).
+int AppStoreWithoutKeys() {
+  Provider provider;
+  auto rp = iya::RelyingParty::Create(provider.Config());
+  auto backing = std::make_shared<Backing>();
+  rp->SetSessionStore(std::make_shared<SharedStore>(backing, false));
+  iya::Login login = SignIn(*rp, "user-1", "P1");
+  std::string key = rp->SessionStoreKey("P1");
+  if (key != "s." + tc::SlotKey(nullptr, "oidc-session", "P1")) return Fail("not the SHA-256 store key");
+  {
+    std::lock_guard<std::mutex> lock(backing->mu);
+    if (backing->keys_seen.count("P1")) return Fail("the store saw the raw id");
+    auto it = backing->entries.find(key);
+    if (it == backing->entries.end() || it->second.refresh_token != login.refresh_token)
+      return Fail("not the plaintext entry");
+    if (it->second.created_at <= 0 || it->second.last_used_at <= 0) return Fail("no lifetimes recorded");
+  }
+  if (!Signed(*rp, "P1")) return Fail("read");
+  rp->RemoveSession("P1");
+  if (Has(backing, key) || Signed(*rp, "P1")) return Fail("remove");
+  return 0;
+}
+
+// A provider: encrypted entries; rotation keeps old entries readable; an
+// entry whose key is gone, a tampered one and a legacy plaintext one are no
+// session and are removed.
+int ProviderAndRotation() {
+  Provider provider;
+  std::string base = provider.Config();
+  auto rp = iya::RelyingParty::Create(base);
+  auto backing = std::make_shared<Backing>();
+  rp->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  rp->SetCacheKeyProvider(iya::StaticCacheKeyProvider({{"k1", Key('1')}}, Key('x')));
+  iya::Login login = SignIn(*rp, "user-1", "R1");
+  std::string key = rp->SessionStoreKey("R1");
+  if (key == "s." + tc::SlotKey(nullptr, "oidc-session", "R1")) return Fail("not an HMAC store key");
+  {
+    std::lock_guard<std::mutex> lock(backing->mu);
+    auto &entry = backing->entries[key];
+    if (entry.token_type != iya::kSealedSessionType || entry.access_token.find("\"kid\":\"k1\"") == std::string::npos)
+      return Fail("not sealed under k1");
+  }
+  rp->SetCacheKeyProvider(iya::StaticCacheKeyProvider({{"k2", Key('2')}, {"k1", Key('1')}}, Key('x')));
+  if (rp->SessionAccessToken("R1").access_token != login.access_token) return Fail("k1 entry unreadable after rotation");
+  SignIn(*rp, "user-2", "R2");
+  {
+    std::lock_guard<std::mutex> lock(backing->mu);
+    if (backing->entries[rp->SessionStoreKey("R2")].access_token.find("\"kid\":\"k2\"") == std::string::npos)
+      return Fail("new entry not under k2");
+  }
+  // k1 retired: its entry is no session, and goes.
+  rp->SetCacheKeyProvider(iya::StaticCacheKeyProvider({{"k2", Key('2')}}, Key('x')));
+  if (Signed(*rp, "R1") || Has(backing, key)) return Fail("an entry under a retired key stayed");
+  if (!Signed(*rp, "R2")) return Fail("k2 entry");
+  // Tampered.
+  std::string key2 = rp->SessionStoreKey("R2");
+  {
+    std::lock_guard<std::mutex> lock(backing->mu);
+    std::string &env = backing->entries[key2].access_token;
+    size_t ct = env.find("\"ct\":\"") + 8;
+    env[ct] = env[ct] == 'A' ? 'B' : 'A';
+  }
+  if (Signed(*rp, "R2") || Has(backing, key2)) return Fail("a tampered entry was accepted or kept");
+  // A legacy plaintext entry where a key is configured.
+  std::string key3 = rp->SessionStoreKey("R3");
+  {
+    std::lock_guard<std::mutex> lock(backing->mu);
+    iya::SessionTokens legacy;
+    legacy.access_token = "legacy-at";
+    legacy.token_type = "Bearer";
+    legacy.subject = "user-3";
+    backing->entries[key3] = legacy;
+  }
+  if (Signed(*rp, "R3") || Has(backing, key3)) return Fail("a plaintext entry was accepted under a key");
+  // Configuration form of the same.
+  auto rp_conf = iya::RelyingParty::Create(provider.Config(KeysConfig()));
+  rp_conf->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  SignIn(*rp_conf, "user-4", "R4");
+  {
+    std::lock_guard<std::mutex> lock(backing->mu);
+    if (backing->entries[rp_conf->SessionStoreKey("R4")].token_type != iya::kSealedSessionType)
+      return Fail("tokenCache.keys did not encrypt");
+  }
+  bool refused = false;
+  try {
+    iya::RelyingParty::Create(provider.Config("{\"tokenCache\":{\"keys\":[{\"kid\":\"k1\",\"key\":\"c2hvcnQ\"}],"
+                                              "\"indexKey\":\"c2hvcnQ\"}}"));
+  } catch (const iya::OidcError &e) {
+    refused = std::string(e.code) == "config" && std::string(e.what()).find("c2hvcnQ") == std::string::npos;
+  }
+  if (!refused) return Fail("a short key was accepted, or the refusal printed it");
+  return 0;
+}
+
+// idleTimeoutSec and absoluteLifetimeSec at the read; 0 turns one off; the
+// read writes lastUsedAt back.
+int Lifetimes() {
+  Provider provider;
+  auto backing = std::make_shared<Backing>();
+  auto rp = iya::RelyingParty::Create(
+      provider.Config("{\"tokenCache\":{\"idleTimeoutSec\":100,\"absoluteLifetimeSec\":1000}}"));
+  rp->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  auto edit = [&](const std::string &id, const std::function<void(iya::SessionTokens &)> &fn) {
+    std::lock_guard<std::mutex> lock(backing->mu);
+    fn(backing->entries[rp->SessionStoreKey(id)]);
+  };
+  double now = static_cast<double>(std::time(nullptr));
+  SignIn(*rp, "user-1", "L1");
+  edit("L1", [&](iya::SessionTokens &t) { t.last_used_at = now - 200; });
+  if (Signed(*rp, "L1") || Has(backing, rp->SessionStoreKey("L1"))) return Fail("idle entry kept");
+  SignIn(*rp, "user-1", "L2");
+  edit("L2", [&](iya::SessionTokens &t) { t.created_at = now - 2000; });
+  if (Signed(*rp, "L2")) return Fail("entry past its absolute lifetime kept");
+  SignIn(*rp, "user-1", "L3");
+  edit("L3", [&](iya::SessionTokens &t) { t.last_used_at = now - 90; });
+  if (!Signed(*rp, "L3")) return Fail("entry within the idle timeout refused");
+  double touched = 0;
+  edit("L3", [&](iya::SessionTokens &t) { touched = t.last_used_at; });
+  if (touched < now - 5) return Fail("lastUsedAt not written back");
+  auto off = iya::RelyingParty::Create(
+      provider.Config("{\"tokenCache\":{\"idleTimeoutSec\":0,\"absoluteLifetimeSec\":0}}"));
+  auto backing2 = std::make_shared<Backing>();
+  off->SetSessionStore(std::make_shared<SharedStore>(backing2, true));
+  SignIn(*off, "user-1", "L4");
+  {
+    std::lock_guard<std::mutex> lock(backing2->mu);
+    auto &t = backing2->entries[off->SessionStoreKey("L4")];
+    t.created_at = now - 1e8;
+    t.last_used_at = now - 1e8;
+  }
+  if (!Signed(*off, "L4")) return Fail("0 did not turn the lifetimes off");
+  bool refused = false;
+  try {
+    iya::RelyingParty::Create(provider.Config("{\"tokenCache\":{\"idleTimeoutSec\":-1}}"));
+  } catch (const iya::OidcError &) {
+    refused = true;
+  }
+  if (!refused) return Fail("a negative idle timeout was accepted");
+  return 0;
+}
+
+// Two relying parties ("processes") over one backing store; the second runs
+// the receiver. Each event removes exactly the sessions it names, in the
+// store, and nothing else.
+int SignalsRemoveExactly() {
+  Provider provider;
+  iya_test_tx *tx = iya_test_tx_start();
+  std::string config = provider.Config(KeysConfig());
+  auto signer = iya::RelyingParty::Create(config);
+  auto watcher = iya::RelyingParty::Create(config);
+  auto backing = std::make_shared<Backing>();
+  signer->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  watcher->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  signer->IndexSessionsForSignals(true);
+  iya::SignalsReceiver::Options opts;
+  opts.headers = [] { return std::map<std::string, std::string>{{"Authorization", "Bearer app-token"}}; };
+  opts.poll_interval_ms = 60000;
+  opts.relying_party = watcher.get();
+  std::atomic<size_t> removed{0};
+  auto rx = iya::SignalsReceiver::New(
+      iya_test_tx_url(tx), [](const std::vector<std::string> &, const iya::SignalEvent &) {}, opts);
+  rx->On("*", [&](const iya::SignalEvent &e) { removed += e.cached_sessions_removed; });
+  rx->Start();
+  for (int i = 0; i < 300 && iya_test_tx_polls(tx) < 1; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  std::string iss = iya_test_tx_url(tx);
+  auto iss_sub = [&](const std::string &sub) {
+    return "{\"format\":\"iss_sub\",\"iss\":\"" + iss + "\",\"sub\":\"" + sub + "\"}";
+  };
+  struct Case {
+    const char *event;
+    std::string subject;
+    bool removes_a;
+  };
+  std::vector<Case> cases = {
+      {"sessionRevoked", "{\"format\":\"opaque\",\"id\":\"sid-user-a\"}", true},
+      {"sessionRevoked", iss_sub("user-a"), true},
+      {"credentialChange", iss_sub("user-a"), true},
+      {"tokenClaimsChange", iss_sub("user-a"), true},
+      {"sessionsRevoked", iss_sub("user-a"), true},
+      {"accountDisabled", iss_sub("user-a"), true},
+      {"accountPurged", iss_sub("user-a"), true},
+      {"credentialCompromise", iss_sub("user-a"), true},
+      {"identifierChanged", iss_sub("user-a"), true},
+      {"credentialChange", "{\"format\":\"email\",\"email\":\"User-A@example.com\"}", true},
+      {"assuranceLevelChange", iss_sub("user-a"), false},
+      {"sessionRevoked", iss_sub("user-nobody"), false},
+  };
+  int round = 0;
+  for (const auto &c : cases) {
+    round++;
+    std::string r = std::to_string(round);
+    SignIn(*signer, "user-a", "A1-" + r);
+    SignIn(*signer, "user-a", "A2-" + r);
+    SignIn(*signer, "user-b", "B1-" + r);
+    removed = 0;
+    iya_oidc_string_free(iya_test_tx_deliver(tx, iya::EventURI(c.event), c.subject.c_str(), nullptr, 0));
+    rx->PollOnce();
+    std::string what = std::string(c.event) + " " + c.subject;
+    bool a1 = Has(backing, signer->SessionStoreKey("A1-" + r));
+    bool a2 = Has(backing, signer->SessionStoreKey("A2-" + r));
+    if (c.removes_a && (a1 || a2)) return Fail(what + ": user-a's entries stayed");
+    if (c.removes_a && removed != 2) return Fail(what + ": reported " + std::to_string(removed.load()) + " removed");
+    if (!c.removes_a && (!a1 || !a2)) return Fail(what + ": removed entries it does not name");
+    if (!c.removes_a && removed != 0) return Fail(what + ": reported a removal");
+    if (!Has(backing, signer->SessionStoreKey("B1-" + r))) return Fail(what + ": removed user-b's entry");
+    if (c.removes_a && Signed(*signer, "A1-" + r)) return Fail(what + ": the signing-in process still has A1");
+    if (!Signed(*signer, "B1-" + r)) return Fail(what + ": B1 signed out");
+    signer->RemoveSession("A1-" + r);
+    signer->RemoveSession("A2-" + r);
+    signer->RemoveSession("B1-" + r);
+  }
+  // Without a receiver nothing is indexed, and the default is unchanged.
+  auto plain = iya::RelyingParty::Create(provider.Config());
+  auto backing2 = std::make_shared<Backing>();
+  plain->SetSessionStore(std::make_shared<SharedStore>(backing2, true));
+  SignIn(*plain, "user-a", "N1");
+  {
+    std::lock_guard<std::mutex> lock(backing2->mu);
+    if (backing2->entries.size() != 1) return Fail("index entries written with no receiver");
+  }
+  rx->Stop();
+  rx.reset();
+  iya_test_tx_free(tx);
+  return 0;
+}
+
+// Nothing printable carries a token, a refresh token, the session handle, a
+// code verifier or a nonce, and no error names the session handle.
+int Redaction() {
+  Provider provider;
+  auto rp = iya::RelyingParty::Create(provider.Config());
+  iya::Transaction txn = rp->Authorize();
+  iya::Login login = SignIn(*rp, "user-1", "handle-secret-123");
+  iya::Access access = rp->SessionAccessToken("handle-secret-123");
+  iya::SessionTokens tokens;
+  tokens.access_token = login.access_token;
+  tokens.refresh_token = login.refresh_token;
+  tokens.id_token = login.id_token;
+  std::ostringstream out;
+  out << login << access << tokens << txn;
+  std::string text = out.str();
+  for (const auto &secret : {login.access_token, login.refresh_token, login.id_token, std::string("handle-secret-123"),
+                             txn.code_verifier, txn.nonce, txn.state})
+    if (!secret.empty() && text.find(secret) != std::string::npos) return Fail("printed a secret: " + text);
+  if (text.find("<redacted>") == std::string::npos) return Fail("nothing marked redacted");
+  try {
+    rp->SessionAccessToken("another-secret-handle");
+    return Fail("an unknown session was accepted");
+  } catch (const iya::OidcError &e) {
+    if (std::string(e.what()).find("another-secret-handle") != std::string::npos) return Fail("the error names the handle");
+  }
+  return 0;
+}
+
+// The opt-in hardening: core files off, not dumpable, keys locked; the
+// library never does it by itself (the other cases run without it).
+int Hardening() {
+  if (prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 1) return Fail("the process was not dumpable before (did the library harden it?)");
+  iya::HardenProcess(iya::kHardenAll);
+  struct rlimit core;
+  if (getrlimit(RLIMIT_CORE, &core) != 0 || core.rlim_cur != 0) return Fail("core files still allowed");
+  if (prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 0) return Fail("still dumpable");
+  if (!tc::LockingKeys()) return Fail("keys not locked");
+  tc::SecretKey key = tc::SecretKey::Random();
+  if (key.size() != 32) return Fail("key");
+  iya_oidc_error err;
+  if (iya_oidc_harden_process(IYA_OIDC_HARDEN_NO_CORE_FILES, &err) != IYA_OIDC_OK) return Fail("C API");
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Concurrency: barrier-started callers, many rounds, two relying parties
+// ("processes") over one backing store.
+
+// Sixteen callers, half in each process, ask for an expiring session's token
+// at once: every one gets a token, and the entry stays one readable session.
+int ConcurrentRefreshAcrossProcesses() {
+  for (int cas = 1; cas >= 0; cas--) {
+    Provider provider;
+    std::string config = provider.Config(KeysConfig());
+    auto one = iya::RelyingParty::Create(config);
+    auto two = iya::RelyingParty::Create(config);
+    auto backing = std::make_shared<Backing>();
+    one->SetSessionStore(std::make_shared<SharedStore>(backing, cas != 0));
+    two->SetSessionStore(std::make_shared<SharedStore>(backing, cas != 0));
+    for (int round = 0; round < 8; round++) {
+      std::string id = "C-" + std::to_string(cas) + "-" + std::to_string(round);
+      iya_test_provider_set_expires_in(provider.stub, 20);
+      SignIn(*one, "user-" + std::to_string(round), id);
+      iya_test_provider_set_expires_in(provider.stub, 300);
+      std::atomic<int> errors{0};
+      Together(16, [&](int i) {
+        try {
+          (i % 2 ? *one : *two).SessionAccessToken(id);
+        } catch (const std::exception &) {
+          errors++;
+        }
+      });
+      if (errors) return Fail("round " + std::to_string(round) + ": " + std::to_string(errors.load()) + " callers failed");
+      if (!Signed(*one, id) || !Signed(*two, id)) return Fail("the session was lost");
+    }
+  }
+  return 0;
+}
+
+// A sign-out in one process and a refresh in the other, released together:
+// the entry never comes back.
+int SignOutRacesRefresh() {
+  Provider provider;
+  std::string config = provider.Config(KeysConfig());
+  auto one = iya::RelyingParty::Create(config);
+  auto two = iya::RelyingParty::Create(config);
+  auto backing = std::make_shared<Backing>();
+  one->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  two->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  two->IndexSessionsForSignals(true);
+  one->IndexSessionsForSignals(true);
+  for (int round = 0; round < 30; round++) {
+    std::string id = "X-" + std::to_string(round);
+    std::string who = "racer-" + std::to_string(round);
+    iya_test_provider_set_expires_in(provider.stub, 20);
+    SignIn(*one, who, id);
+    iya_test_provider_set_expires_in(provider.stub, 300);
+    Together(4, [&](int i) {
+      try {
+        if (i == 0) two->RemoveSession(id);
+        else if (i == 1) two->RemoveSessionsOf("sub", who);
+        else one->SessionAccessToken(id);
+      } catch (const std::exception &) {
+      }
+    });
+    if (Has(backing, one->SessionStoreKey(id))) return Fail("round " + std::to_string(round) + ": the refresh brought the entry back");
+    if (Signed(*one, id)) return Fail("round " + std::to_string(round) + ": still signed in");
+  }
+  return 0;
+}
+
+// Sign-ins, reads and revocations of many people at once in two processes:
+// a revocation removes that person's entries only.
+int RevocationUnderLoad() {
+  Provider provider;
+  std::string config = provider.Config(KeysConfig());
+  auto one = iya::RelyingParty::Create(config);
+  auto two = iya::RelyingParty::Create(config);
+  auto backing = std::make_shared<Backing>();
+  one->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  two->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  one->IndexSessionsForSignals(true);
+  two->IndexSessionsForSignals(true);
+  for (int round = 0; round < 5; round++) {
+    std::string r = std::to_string(round);
+    Together(8, [&](int i) { SignIn(i % 2 ? *one : *two, "p" + std::to_string(i % 4) + "-" + r, "V" + r + "-" + std::to_string(i)); });
+    Together(8, [&](int i) {
+      if (i == 0) two->RemoveSessionsOf("sub", "p0-" + r);
+      else Signed(i % 2 ? *one : *two, "V" + r + "-" + std::to_string(i));
+    });
+    for (int i = 0; i < 8; i++) {
+      bool present = Has(backing, one->SessionStoreKey("V" + r + "-" + std::to_string(i)));
+      if (present == (i % 4 == 0)) return Fail("round " + r + ": session " + std::to_string(i) + (present ? " kept" : " lost"));
+    }
+  }
+  return 0;
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+  signal(SIGPIPE, SIG_IGN);
+  if (argc < 2) return Fail("usage: oidc_token_cache_tests <case>");
+  std::string name = argv[1];
+  std::map<std::string, std::function<int()>> cases = {
+      {"tc_EnvelopeRoundTrip", EnvelopeRoundTrip},
+      {"tc_MemoryStoreEncrypts", MemoryStoreEncrypts},
+      {"tc_AppStoreWithoutKeys", AppStoreWithoutKeys},
+      {"tc_ProviderAndRotation", ProviderAndRotation},
+      {"tc_Lifetimes", Lifetimes},
+      {"tc_SignalsRemoveExactly", SignalsRemoveExactly},
+      {"tc_Redaction", Redaction},
+      {"tc_Hardening", Hardening},
+      {"tc_concurrency_RefreshAcrossProcesses", ConcurrentRefreshAcrossProcesses},
+      {"tc_concurrency_SignOutRacesRefresh", SignOutRacesRefresh},
+      {"tc_concurrency_RevocationUnderLoad", RevocationUnderLoad},
+  };
+  auto it = cases.find(name);
+  if (it == cases.end()) return Fail("no case " + name);
+  try {
+    int rc = it->second();
+    if (rc == 0) std::printf("ok %s\n", name.c_str());
+    return rc;
+  } catch (const std::exception &e) {
+    return Fail(name + " threw: " + e.what());
+  }
+}

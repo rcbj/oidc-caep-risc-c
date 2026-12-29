@@ -1490,3 +1490,101 @@ int TestSessionTokenCache(void) {
   iya_test_provider_free(stub);
   return 0;
 }
+
+/* The token cache's C API (docs/token-cache.md): compare-and-set, a key
+   provider, the hashed store key, removal through the index, hardening. */
+static int store_cas(void *user, const char *id, const char *expected, const char *next) {
+  CStore *st = user;
+  int done = 0;
+  pthread_mutex_lock(&st->mu);
+  int slot = -1;
+  for (int i = 0; i < 8; i++)
+    if (st->docs[i] && strcmp(st->ids[i], id) == 0) slot = i;
+  int same = expected ? (slot >= 0 && strcmp(st->docs[slot], expected) == 0) : slot < 0;
+  if (same) {
+    done = 1;
+    if (!next) {
+      free(st->docs[slot]);
+      st->docs[slot] = NULL;
+    } else {
+      for (int i = 0; i < 8 && slot < 0; i++)
+        if (!st->docs[i]) slot = i;
+      if (slot >= 0) {
+        free(st->docs[slot]);
+        snprintf(st->ids[slot], sizeof st->ids[slot], "%s", id);
+        st->docs[slot] = strdup(next);
+      } else {
+        done = 0;
+      }
+    }
+  }
+  pthread_mutex_unlock(&st->mu);
+  return done;
+}
+
+static int keys_current(void *user, char kid[65], unsigned char key[32]) {
+  (void)user;
+  snprintf(kid, 65, "%s", "c1");
+  memset(key, 7, 32);
+  return 1;
+}
+
+static int keys_by_id(void *user, const char *kid, unsigned char key[32]) {
+  (void)user;
+  if (strcmp(kid, "c1") != 0) return 0;
+  memset(key, 7, 32);
+  return 1;
+}
+
+static int keys_index(void *user, unsigned char key[32]) {
+  (void)user;
+  memset(key, 9, 32);
+  return 1;
+}
+
+int TestTokenCacheCApi(void) {
+  iya_test_provider *stub = iya_test_provider_start();
+  iya_oidc_error err;
+  iya_oidc_rp *rp = rp_from(stub, NULL, &err);
+  if (!rp) return failed(err.message);
+  CStore store;
+  memset(&store, 0, sizeof store);
+  pthread_mutex_init(&store.mu, NULL);
+  iya_oidc_session_store hooks = {&store, store_get, store_put, store_remove};
+  if (iya_oidc_set_session_store_cas(rp, &hooks, NULL, &err) == IYA_OIDC_OK) return failed("no cas accepted");
+  if (iya_oidc_set_session_store_cas(rp, &hooks, store_cas, &err) != IYA_OIDC_OK) return failed(err.message);
+  iya_oidc_cache_keys keys = {NULL, keys_current, keys_by_id, keys_index};
+  if (iya_oidc_set_cache_keys(rp, &keys, &err) != IYA_OIDC_OK) return failed(err.message);
+  iya_oidc_index_sessions(rp, 1);
+  iya_oidc_login *login = NULL;
+  if (sign_in_with(rp, NULL, "K1", &login, NULL, &err) != IYA_OIDC_OK) return failed(err.message);
+  char *key = iya_oidc_session_store_key(rp, "K1");
+  if (!key || strcmp(key, "K1") == 0 || contains(key, "K1")) return failed("store key");
+  int entry = -1;
+  for (int i = 0; i < 8; i++)
+    if (store.docs[i] && strcmp(store.ids[i], key) == 0) entry = i;
+  if (entry < 0) return failed("no entry under the store key");
+  if (strncmp(store.docs[entry], "{\"v\":1,\"kid\":\"c1\"", 17) != 0) return failed("not an envelope");
+  if (contains(store.docs[entry], iya_oidc_login_access_token(login))) return failed("the token shows");
+  char *token = NULL;
+  if (iya_oidc_session_access_token(rp, "K1", &token, NULL, &err) != IYA_OIDC_OK) return failed(err.message);
+  if (strcmp(token, iya_oidc_login_access_token(login)) != 0) return failed("read back");
+  iya_oidc_string_free(token);
+  size_t removed = 0;
+  if (iya_oidc_sessions_remove_of(rp, "sub", iya_oidc_login_subject(login), &removed, &err) != IYA_OIDC_OK)
+    return failed(err.message);
+  if (removed != 1) return failed("removed by subject");
+  for (int i = 0; i < 8; i++)
+    if (store.docs[i] && strcmp(store.ids[i], key) == 0) return failed("the entry stayed");
+  if (iya_oidc_sessions_remove_of(rp, "bogus", "x", &removed, &err) == IYA_OIDC_OK) return failed("bogus kind");
+  iya_oidc_string_free(key);
+  iya_oidc_login_free(login);
+  if (iya_oidc_set_cache_keys(rp, NULL, &err) != IYA_OIDC_OK) return failed(err.message);
+  if (iya_oidc_set_session_store(rp, NULL, &err) != IYA_OIDC_OK) return failed(err.message);
+  for (int i = 0; i < 8; i++) free(store.docs[i]);
+  pthread_mutex_destroy(&store.mu);
+  if (iya_oidc_harden_process(IYA_OIDC_HARDEN_NO_CORE_FILES, &err) != IYA_OIDC_OK) return failed(err.message);
+  iya_oidc_rp_free(rp);
+  iya_test_provider_free(stub);
+  return 0;
+}

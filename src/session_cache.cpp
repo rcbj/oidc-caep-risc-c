@@ -1,0 +1,506 @@
+// SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
+// SPDX-License-Identifier: MIT
+
+#include "session_cache.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <map>
+#include <ostream>
+
+#include "token_cache.hpp"
+#include "util.hpp"
+
+namespace iya {
+
+const char *const kSealedSessionType = "iya-token-cache/v1";
+
+namespace {
+
+const char *const kSessionNs = "oidc-session";
+const char *const kIndexNs = "oidc-session-index";
+const char *const kIndexType = "iya-token-cache-index/v1";
+// lastUsedAt is written back at most once in this many seconds.
+constexpr double kTouchEverySec = 60;
+// Compare-and-set retries for an index entry several writers update.
+constexpr int kIndexTries = 16;
+// The sessions one index entry keeps (the oldest go first).
+constexpr size_t kIndexMax = 256;
+
+std::once_flag g_plain_warning;
+
+void WarnPlaintext() {
+  std::call_once(g_plain_warning, [] {
+    std::fprintf(stderr,
+                 "oidc: warning: the session store the application supplied has no cache key provider, so its "
+                 "entries are not encrypted; set tokenCache.keys in the configuration or call "
+                 "RelyingParty::SetCacheKeyProvider (docs/token-cache.md)\n");
+  });
+}
+
+// A random key and index key, made when a memory store is built, held only
+// in memory and never handed to anything outside the library.
+class EphemeralKeys : public CacheKeyProvider {
+ public:
+  EphemeralKeys() : key_(tokencache::SecretKey::Random()), index_(tokencache::SecretKey::Random()) {}
+  void Current(std::string &kid, std::string &key) override {
+    kid = "memory";
+    key.assign(reinterpret_cast<const char *>(key_.data()), key_.size());
+  }
+  bool ById(const std::string &kid, std::string &key) override {
+    if (kid != "memory") return false;
+    key.assign(reinterpret_cast<const char *>(key_.data()), key_.size());
+    return true;
+  }
+  std::string IndexKey() override { return std::string(reinterpret_cast<const char *>(index_.data()), index_.size()); }
+
+ private:
+  tokencache::SecretKey key_;
+  tokencache::SecretKey index_;
+};
+
+// A provider's key as a SecretKey; the copy it handed back is wiped.
+tokencache::SecretKey Held(std::string &bytes) {
+  tokencache::SecretKey key(bytes);
+  tokencache::Wipe(bytes);
+  return key;
+}
+
+bool SameTokens(const SessionTokens &a, const SessionTokens &b) { return a == b; }
+
+std::vector<std::string> ListOf(const J &doc) {
+  std::vector<std::string> out;
+  const J *list = doc.find("sessions");
+  if (list && list->type == JType::Array)
+    for (const auto &item : list->a)
+      if (item.type == JType::String) out.push_back(item.s);
+  return out;
+}
+
+J DocOf(const std::vector<std::string> &slots) {
+  J list = J::arr();
+  for (const auto &slot : slots) list.a.push_back(J::str(slot));
+  J doc = J::obj();
+  doc.set("sessions", list);
+  return doc;
+}
+
+std::string ClaimOf(const std::string &claims_json, const char *name) {
+  if (claims_json.empty()) return {};
+  try {
+    J claims = Parse(claims_json);
+    if (claims.type != JType::Object) return {};
+    const J *v = claims.find(name);
+    return v && v->type == JType::String ? v->s : std::string();
+  } catch (const std::exception &) {
+    return {};
+  }
+}
+
+}  // namespace
+
+bool operator==(const SessionTokens &a, const SessionTokens &b) {
+  return a.access_token == b.access_token && a.token_type == b.token_type && a.refresh_token == b.refresh_token &&
+         a.id_token == b.id_token && a.scope == b.scope && a.subject == b.subject && a.claims_json == b.claims_json &&
+         a.has_expires == b.has_expires && (!a.has_expires || a.expires_at == b.expires_at) &&
+         a.created_at == b.created_at && a.last_used_at == b.last_used_at;
+}
+
+bool operator!=(const SessionTokens &a, const SessionTokens &b) { return !(a == b); }
+
+int SessionStore::CompareAndSet(const std::string &, const SessionTokens *, const SessionTokens *) { return -1; }
+
+CacheKeyProvider::~CacheKeyProvider() = default;
+
+namespace {
+
+class StaticKeys : public CacheKeyProvider {
+ public:
+  StaticKeys(const std::vector<std::pair<std::string, std::string>> &keys, const std::string &index_key)
+      : index_(index_key) {
+    for (const auto &kv : keys) {
+      kids_.push_back(kv.first);
+      keys_.emplace(kv.first, tokencache::SecretKey(kv.second));
+    }
+  }
+  void Current(std::string &kid, std::string &key) override {
+    kid = kids_.front();
+    const auto &held = keys_.at(kid);
+    key.assign(reinterpret_cast<const char *>(held.data()), held.size());
+  }
+  bool ById(const std::string &kid, std::string &key) override {
+    auto it = keys_.find(kid);
+    if (it == keys_.end()) return false;
+    key.assign(reinterpret_cast<const char *>(it->second.data()), it->second.size());
+    return true;
+  }
+  std::string IndexKey() override { return std::string(reinterpret_cast<const char *>(index_.data()), index_.size()); }
+
+ private:
+  std::vector<std::string> kids_;
+  std::map<std::string, tokencache::SecretKey> keys_;
+  tokencache::SecretKey index_;
+};
+
+}  // namespace
+
+std::shared_ptr<CacheKeyProvider> StaticCacheKeyProvider(const std::vector<std::pair<std::string, std::string>> &keys,
+                                                         const std::string &index_key) {
+  if (keys.empty()) throw OidcError("config", "a cache key provider needs at least one key");
+  for (const auto &kv : keys) {
+    if (!tokencache::ValidKid(kv.first))
+      throw OidcError("config", "a cache key id must be 1 to 64 of A-Z a-z 0-9 . _ -");
+    if (kv.second.size() != tokencache::kKeyBytes)
+      throw OidcError("config", "cache key " + kv.first + " is not 32 bytes");
+  }
+  if (index_key.size() != tokencache::kKeyBytes) throw OidcError("config", "the cache index key is not 32 bytes");
+  return std::make_shared<StaticKeys>(keys, index_key);
+}
+
+void HardenProcess(unsigned flags) {
+  std::string failed = tokencache::Harden(flags);
+  if (!failed.empty()) throw OidcError("config", "process hardening failed: " + failed);
+}
+
+J SessionTokensToJSON(const SessionTokens &tokens) {
+  J doc = J::obj();
+  doc.set("access_token", J::str(tokens.access_token));
+  doc.set("token_type", J::str(tokens.token_type));
+  doc.set("refresh_token", J::str(tokens.refresh_token));
+  doc.set("id_token", J::str(tokens.id_token));
+  doc.set("scope", J::str(tokens.scope));
+  doc.set("subject", J::str(tokens.subject));
+  doc.set("claims_json", J::str(tokens.claims_json));
+  if (tokens.has_expires) doc.set("expires_at", J::floating(tokens.expires_at));
+  if (tokens.created_at > 0) doc.set("created_at", J::floating(tokens.created_at));
+  if (tokens.last_used_at > 0) doc.set("last_used_at", J::floating(tokens.last_used_at));
+  return doc;
+}
+
+bool SessionTokensFromJSON(const J &doc, SessionTokens &out) {
+  if (doc.type != JType::Object) return false;
+  out = SessionTokens();
+  out.access_token = Sprint(doc.find("access_token"));
+  out.token_type = Sprint(doc.find("token_type"));
+  out.refresh_token = Sprint(doc.find("refresh_token"));
+  out.id_token = Sprint(doc.find("id_token"));
+  out.scope = Sprint(doc.find("scope"));
+  out.subject = Sprint(doc.find("subject"));
+  out.claims_json = Sprint(doc.find("claims_json"));
+  out.has_expires = AsFloat(doc.find("expires_at"), out.expires_at);
+  if (!out.has_expires) out.expires_at = 0;
+  if (!AsFloat(doc.find("created_at"), out.created_at)) out.created_at = 0;
+  if (!AsFloat(doc.find("last_used_at"), out.last_used_at)) out.last_used_at = 0;
+  return true;
+}
+
+struct MemorySessionStore::Impl {
+  std::mutex mu;
+  std::map<std::string, SessionTokens> entries;
+  std::shared_ptr<CacheKeyProvider> keys = std::make_shared<EphemeralKeys>();
+};
+
+MemorySessionStore::MemorySessionStore() : impl_(std::make_unique<Impl>()) {}
+MemorySessionStore::~MemorySessionStore() = default;
+
+bool MemorySessionStore::Get(const std::string &session_id, SessionTokens &out) {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  auto it = impl_->entries.find(session_id);
+  if (it == impl_->entries.end()) return false;
+  out = it->second;
+  return true;
+}
+
+void MemorySessionStore::Put(const std::string &session_id, const SessionTokens &tokens) {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  impl_->entries[session_id] = tokens;
+}
+
+void MemorySessionStore::Remove(const std::string &session_id) {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  impl_->entries.erase(session_id);
+}
+
+int MemorySessionStore::CompareAndSet(const std::string &session_id, const SessionTokens *expected,
+                                      const SessionTokens *next) {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  auto it = impl_->entries.find(session_id);
+  bool present = it != impl_->entries.end();
+  if (expected ? (!present || !SameTokens(it->second, *expected)) : present) return 0;
+  if (next) impl_->entries[session_id] = *next;
+  else impl_->entries.erase(session_id);
+  return 1;
+}
+
+std::shared_ptr<CacheKeyProvider> detail::StoreKeys::Of(MemorySessionStore &store) { return store.impl_->keys; }
+
+SessionCache::SessionCache() : store_(std::make_shared<MemorySessionStore>()) {}
+
+void SessionCache::SetStore(std::shared_ptr<SessionStore> store) {
+  std::lock_guard<std::mutex> lock(mu_);
+  store_ = store ? std::move(store) : std::make_shared<MemorySessionStore>();
+}
+
+void SessionCache::SetKeys(std::shared_ptr<CacheKeyProvider> keys) {
+  std::lock_guard<std::mutex> lock(mu_);
+  app_keys_ = std::move(keys);
+}
+
+void SessionCache::Configure(const Settings &settings) {
+  std::lock_guard<std::mutex> lock(mu_);
+  settings_ = settings;
+}
+
+void SessionCache::SetIndex(bool on) {
+  std::lock_guard<std::mutex> lock(mu_);
+  settings_.index = on;
+}
+
+SessionCache::View SessionCache::Snapshot() const {
+  View v;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    v.store = store_;
+    v.keys = app_keys_;
+    v.settings = settings_;
+  }
+  if (!v.keys) {
+    // The library's own memory store encrypts under its own key; any other
+    // store without a provider keeps entries as it always did.
+    if (auto *memory = dynamic_cast<MemorySessionStore *>(v.store.get())) {
+      v.keys = detail::StoreKeys::Of(*memory);
+      v.own_keys = true;
+    }
+  }
+  return v;
+}
+
+std::string SessionCache::SlotFor(const View &v, const std::string &ns, const std::string &id) const {
+  if (!v.keys) return tokencache::SlotKey(nullptr, ns, id);
+  std::string bytes = v.keys->IndexKey();
+  tokencache::SecretKey index = Held(bytes);
+  return tokencache::SlotKey(&index, ns, id);
+}
+
+std::string SessionCache::Slot(const std::string &session_id) const {
+  return "s." + SlotFor(Snapshot(), kSessionNs, session_id);
+}
+
+bool SessionCache::Encode(const View &v, const std::string &ns, const std::string &slot,
+                          const std::string &plain_type, const J &plain, SessionTokens &out) const {
+  out = SessionTokens();
+  if (v.keys) {
+    std::string kid;
+    std::string bytes;
+    v.keys->Current(kid, bytes);
+    tokencache::SecretKey key = Held(bytes);
+    std::string text = Stringify(plain);
+    try {
+      out.access_token = tokencache::Seal(key, kid, ns, slot, text);
+    } catch (const std::exception &e) {
+      tokencache::Wipe(text);
+      throw OidcError("config", std::string("the session token cache could not encrypt an entry: ") + e.what());
+    }
+    tokencache::Wipe(text);
+    out.token_type = kSealedSessionType;
+    return true;
+  }
+  if (plain_type.empty()) return SessionTokensFromJSON(plain, out);
+  out.token_type = plain_type;
+  out.claims_json = Stringify(plain);
+  return true;
+}
+
+bool SessionCache::Decode(const View &v, const std::string &ns, const std::string &slot, const SessionTokens &stored,
+                          const std::string &plain_type, J &plain) const {
+  if (stored.token_type == kSealedSessionType) {
+    if (!v.keys) return false;
+    std::string kid;
+    if (!tokencache::EnvelopeKid(stored.access_token, kid)) return false;
+    std::string bytes;
+    if (!v.keys->ById(kid, bytes)) return false;
+    tokencache::SecretKey key = Held(bytes);
+    std::string text;
+    if (!tokencache::Open(key, ns, slot, stored.access_token, text)) return false;
+    try {
+      plain = Parse(text);
+    } catch (const std::exception &) {
+      tokencache::Wipe(text);
+      return false;
+    }
+    tokencache::Wipe(text);
+    return plain.type == JType::Object;
+  }
+  // An unencrypted entry is accepted only where no key is configured.
+  if (v.keys) return false;
+  if (plain_type.empty()) {
+    if (stored.token_type == kIndexType) return false;
+    plain = SessionTokensToJSON(stored);
+    return true;
+  }
+  if (stored.token_type != plain_type) return false;
+  try {
+    plain = Parse(stored.claims_json);
+  } catch (const std::exception &) {
+    return false;
+  }
+  return plain.type == JType::Object;
+}
+
+bool SessionCache::Cas(const View &v, const std::string &slot, const SessionTokens *expected,
+                       const SessionTokens *next) const {
+  int done = v.store->CompareAndSet(slot, expected, next);
+  if (done >= 0) return done == 1;
+  // The store has no compare-and-set: read, compare and write. Between
+  // processes this is not atomic (docs/token-cache.md).
+  SessionTokens now;
+  bool present = v.store->Get(slot, now);
+  if (expected ? (!present || now != *expected) : present) return false;
+  if (next) v.store->Put(slot, *next);
+  else v.store->Remove(slot);
+  return true;
+}
+
+bool SessionCache::Load(const std::string &slot, SessionTokens &entry, SessionTokens &stored, bool touch) {
+  View v = Snapshot();
+  if (!v.store->Get(slot, stored)) return false;
+  J plain;
+  if (!Decode(v, kSessionNs, slot, stored, "", plain) || !SessionTokensFromJSON(plain, entry)) {
+    // Tampered, written under a key that is gone, or plaintext where a key
+    // is configured: no session, and the entry goes.
+    Cas(v, slot, &stored, nullptr);
+    return false;
+  }
+  double now = NowSec();
+  bool write = false;
+  if (entry.created_at <= 0) {
+    entry.created_at = now;
+    write = true;
+  }
+  if (entry.last_used_at <= 0) entry.last_used_at = entry.created_at;
+  const Settings &s = v.settings;
+  if ((s.absolute_lifetime_sec > 0 && now - entry.created_at >= s.absolute_lifetime_sec) ||
+      (s.idle_timeout_sec > 0 && now - entry.last_used_at >= s.idle_timeout_sec)) {
+    Cas(v, slot, &stored, nullptr);
+    return false;
+  }
+  if (touch && (write || now - entry.last_used_at >= kTouchEverySec)) {
+    SessionTokens touched = entry;
+    touched.last_used_at = now;
+    // A lost race only means another reader touched it first.
+    if (Replace(slot, stored, touched)) entry = touched;
+  }
+  return true;
+}
+
+void SessionCache::Insert(const std::string &slot, SessionTokens entry) {
+  View v = Snapshot();
+  double now = NowSec();
+  entry.created_at = now;
+  entry.last_used_at = now;
+  SessionTokens out;
+  Encode(v, kSessionNs, slot, "", SessionTokensToJSON(entry), out);
+  if (!v.keys) WarnPlaintext();
+  v.store->Put(slot, out);
+  if (!v.settings.index) return;
+  AddToIndex(v, "sub", entry.subject, slot);
+  AddToIndex(v, "sid", ClaimOf(entry.claims_json, "sid"), slot);
+  AddToIndex(v, "email", ToLower(ClaimOf(entry.claims_json, "email")), slot);
+}
+
+bool SessionCache::Replace(const std::string &slot, SessionTokens &stored, const SessionTokens &entry) {
+  View v = Snapshot();
+  SessionTokens next;
+  Encode(v, kSessionNs, slot, "", SessionTokensToJSON(entry), next);
+  if (!Cas(v, slot, &stored, &next)) return false;
+  stored = next;
+  return true;
+}
+
+bool SessionCache::RemoveIf(const std::string &slot, const SessionTokens &stored) {
+  return Cas(Snapshot(), slot, &stored, nullptr);
+}
+
+void SessionCache::Remove(const std::string &slot) { Snapshot().store->Remove(slot); }
+
+void SessionCache::AddToIndex(const View &v, const std::string &kind, const std::string &value,
+                              const std::string &slot) {
+  if (value.empty()) return;
+  std::string index_slot = "i." + SlotFor(v, kIndexNs, kind + "\n" + value);
+  for (int attempt = 0; attempt < kIndexTries; attempt++) {
+    SessionTokens stored;
+    bool present = v.store->Get(index_slot, stored);
+    std::vector<std::string> slots;
+    J plain;
+    if (present && Decode(v, kIndexNs, index_slot, stored, kIndexType, plain)) slots = ListOf(plain);
+    if (std::find(slots.begin(), slots.end(), slot) != slots.end()) return;
+    slots.push_back(slot);
+    while (slots.size() > kIndexMax) slots.erase(slots.begin());
+    SessionTokens next;
+    Encode(v, kIndexNs, index_slot, kIndexType, DocOf(slots), next);
+    if (Cas(v, index_slot, present ? &stored : nullptr, &next)) return;
+  }
+}
+
+std::vector<std::string> SessionCache::Indexed(const std::string &kind, const std::string &value,
+                                               std::string &index_slot, SessionTokens &index_stored) {
+  View v = Snapshot();
+  index_slot = "i." + SlotFor(v, kIndexNs, kind + "\n" + value);
+  if (!v.store->Get(index_slot, index_stored)) return {};
+  J plain;
+  if (!Decode(v, kIndexNs, index_slot, index_stored, kIndexType, plain)) return {};
+  return ListOf(plain);
+}
+
+void SessionCache::Unindex(const std::string &index_slot, const std::vector<std::string> &gone) {
+  View v = Snapshot();
+  for (int attempt = 0; attempt < kIndexTries; attempt++) {
+    SessionTokens stored;
+    if (!v.store->Get(index_slot, stored)) return;
+    std::vector<std::string> slots;
+    J plain;
+    if (Decode(v, kIndexNs, index_slot, stored, kIndexType, plain)) slots = ListOf(plain);
+    std::vector<std::string> kept;
+    for (const auto &slot : slots)
+      if (std::find(gone.begin(), gone.end(), slot) == gone.end()) kept.push_back(slot);
+    if (kept.empty()) {
+      if (Cas(v, index_slot, &stored, nullptr)) return;
+      continue;
+    }
+    SessionTokens next;
+    Encode(v, kIndexNs, index_slot, kIndexType, DocOf(kept), next);
+    if (Cas(v, index_slot, &stored, &next)) return;
+  }
+}
+
+namespace {
+
+const char *Hidden(const std::string &value) { return value.empty() ? "<none>" : "<redacted>"; }
+
+}  // namespace
+
+std::ostream &operator<<(std::ostream &out, const SessionTokens &t) {
+  return out << "SessionTokens{token_type=" << (t.token_type == kSealedSessionType ? "<sealed>" : t.token_type)
+             << ", access_token=" << Hidden(t.access_token) << ", refresh_token=" << Hidden(t.refresh_token)
+             << ", id_token=" << Hidden(t.id_token) << ", scope=" << t.scope << ", subject=" << t.subject
+             << ", expires_at=" << t.expires_at << "}";
+}
+
+std::ostream &operator<<(std::ostream &out, const Login &l) {
+  return out << "Login{subject=" << l.subject << ", issuer=" << l.issuer << ", sid=" << l.sid
+             << ", token_type=" << l.token_type << ", access_token=" << Hidden(l.access_token)
+             << ", refresh_token=" << Hidden(l.refresh_token) << ", id_token=" << Hidden(l.id_token)
+             << ", session_id=" << Hidden(l.session_id) << ", scope=" << l.scope << ", acr=" << l.acr << "}";
+}
+
+std::ostream &operator<<(std::ostream &out, const Access &a) {
+  return out << "Access{token_type=" << a.token_type << ", access_token=" << Hidden(a.access_token)
+             << ", scope=" << a.scope << ", expires_at=" << a.expires_at << "}";
+}
+
+std::ostream &operator<<(std::ostream &out, const Transaction &t) {
+  return out << "Transaction{state=" << Hidden(t.state) << ", nonce=" << Hidden(t.nonce)
+             << ", code_verifier=" << Hidden(t.code_verifier) << ", redirect_uri=" << t.redirect_uri << "}";
+}
+
+}  // namespace iya

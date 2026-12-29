@@ -469,6 +469,7 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
   int max_events = 50;
   SessionIndex index;
   RelyingParty *relying_party = nullptr;
+  bool remove_cached = true;
   bool add_subjects = true;
   // Subjects the transmitter accepted, by the stringified subject. The
   // application subject is not recorded: it is never removed.
@@ -781,6 +782,14 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
       if (!subject.person.empty()) event.subject["person"] = subject.person;
       if (!subject.email.empty()) event.subject["email"] = subject.email;
       if (!subject.idp_session.empty()) event.subject["idpSession"] = subject.idp_session;
+      if (relying_party && remove_cached) {
+        // Through the store and its indexes, so every process sharing the
+        // store loses the entries, tracked here or not.
+        try {
+          event.cached_sessions_removed = relying_party->RemoveSessionsForSignal(ev.first, subject);
+        } catch (const std::exception &) {
+        }
+      }
       if (ends) {
         try {
           if (on_end) on_end(event.sessions, event);
@@ -1114,6 +1123,8 @@ std::unique_ptr<SignalsReceiver> SignalsReceiver::New(
   impl->on_response = std::move(opts.on_response);
   impl->events_requested = opts.events_requested.empty() ? DefaultRequested() : opts.events_requested;
   impl->relying_party = opts.relying_party;
+  impl->remove_cached = opts.remove_cached_sessions;
+  if (opts.relying_party && opts.remove_cached_sessions) opts.relying_party->IndexSessionsForSignals(true);
   impl->add_subjects = opts.add_subjects;
   if (opts.relying_party) {
     impl->add_subjects = opts.add_subjects && opts.relying_party->add_subjects();

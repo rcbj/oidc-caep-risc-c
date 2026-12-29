@@ -18,6 +18,8 @@
 #include <vector>
 
 #include "json.hpp"
+#include "session_cache.hpp"
+#include "token_cache.hpp"
 
 namespace {
 
@@ -128,10 +130,32 @@ std::string TrustOf(const char *value) {
   return body.str();
 }
 
-// A C session store behind the C++ interface; entries cross as JSON.
+// A C session store behind the C++ interface; entries cross as JSON: the
+// plaintext object, or the encrypted envelope as it is.
+std::string EntryJSON(const iya::SessionTokens &tokens) {
+  if (tokens.token_type == iya::kSealedSessionType) return tokens.access_token;
+  return iya::Stringify(iya::SessionTokensToJSON(tokens));
+}
+
+bool EntryOf(const std::string &text, iya::SessionTokens &out) {
+  if (text.rfind("{\"v\":1,", 0) == 0) {
+    out = iya::SessionTokens();
+    out.token_type = iya::kSealedSessionType;
+    out.access_token = text;
+    return true;
+  }
+  iya::J doc;
+  try {
+    doc = iya::Parse(text);
+  } catch (const std::exception &) {
+    return false;
+  }
+  return iya::SessionTokensFromJSON(doc, out);
+}
+
 class CSessionStore : public iya::SessionStore {
  public:
-  explicit CSessionStore(const iya_oidc_session_store &c) : c_(c) {}
+  CSessionStore(const iya_oidc_session_store &c, iya_oidc_session_cas_fn cas) : c_(c), cas_(cas) {}
 
   bool Get(const std::string &id, iya::SessionTokens &out) override {
     if (!c_.get) return false;
@@ -141,46 +165,78 @@ class CSessionStore : public iya::SessionStore {
       return false;
     }
     std::string text = raw;
+    iya::tokencache::Wipe(raw, std::strlen(raw));
     std::free(raw);
-    iya::J doc;
-    try {
-      doc = iya::Parse(text);
-    } catch (const std::exception &) {
-      return false;
-    }
-    if (doc.type != iya::JType::Object) return false;
-    out.access_token = iya::Sprint(doc.find("access_token"));
-    out.token_type = iya::Sprint(doc.find("token_type"));
-    out.refresh_token = iya::Sprint(doc.find("refresh_token"));
-    out.id_token = iya::Sprint(doc.find("id_token"));
-    out.scope = iya::Sprint(doc.find("scope"));
-    out.subject = iya::Sprint(doc.find("subject"));
-    out.claims_json = iya::Sprint(doc.find("claims_json"));
-    out.has_expires = iya::AsFloat(doc.find("expires_at"), out.expires_at);
-    return true;
+    bool ok = EntryOf(text, out);
+    iya::tokencache::Wipe(text);
+    return ok;
   }
 
   void Put(const std::string &id, const iya::SessionTokens &tokens) override {
     if (!c_.put) return;
-    iya::J doc = iya::J::obj();
-    doc.set("access_token", iya::J::str(tokens.access_token));
-    doc.set("token_type", iya::J::str(tokens.token_type));
-    doc.set("refresh_token", iya::J::str(tokens.refresh_token));
-    doc.set("id_token", iya::J::str(tokens.id_token));
-    doc.set("scope", iya::J::str(tokens.scope));
-    doc.set("subject", iya::J::str(tokens.subject));
-    doc.set("claims_json", iya::J::str(tokens.claims_json));
-    if (tokens.has_expires) doc.set("expires_at", iya::J::floating(tokens.expires_at));
-    std::string text = iya::Stringify(doc);
+    std::string text = EntryJSON(tokens);
     c_.put(c_.user, id.c_str(), text.c_str());
+    iya::tokencache::Wipe(text);
   }
 
   void Remove(const std::string &id) override {
     if (c_.remove) c_.remove(c_.user, id.c_str());
   }
 
+  int CompareAndSet(const std::string &id, const iya::SessionTokens *expected,
+                    const iya::SessionTokens *next) override {
+    if (!cas_) return -1;
+    std::string want = expected ? EntryJSON(*expected) : std::string();
+    std::string put = next ? EntryJSON(*next) : std::string();
+    int done = cas_(c_.user, id.c_str(), expected ? want.c_str() : nullptr, next ? put.c_str() : nullptr);
+    iya::tokencache::Wipe(want);
+    iya::tokencache::Wipe(put);
+    return done == 1 ? 1 : 0;
+  }
+
  private:
   iya_oidc_session_store c_;
+  iya_oidc_session_cas_fn cas_;
+};
+
+// A C key provider behind the C++ interface.
+class CCacheKeys : public iya::CacheKeyProvider {
+ public:
+  explicit CCacheKeys(const iya_oidc_cache_keys &c) : c_(c) {}
+
+  void Current(std::string &kid, std::string &key) override {
+    char id[65] = {0};
+    unsigned char bytes[32];
+    int ok = c_.current(c_.user, id, bytes);
+    id[64] = '\0';
+    if (ok == 1) {
+      kid = id;
+      key.assign(reinterpret_cast<char *>(bytes), sizeof bytes);
+    }
+    iya::tokencache::Wipe(bytes, sizeof bytes);
+    if (ok != 1) throw iya::OidcError("config", "the cache key provider has no current key");
+  }
+
+  bool ById(const std::string &kid, std::string &key) override {
+    unsigned char bytes[32];
+    int ok = c_.by_id(c_.user, kid.c_str(), bytes);
+    if (ok == 1) key.assign(reinterpret_cast<char *>(bytes), sizeof bytes);
+    iya::tokencache::Wipe(bytes, sizeof bytes);
+    return ok == 1;
+  }
+
+  std::string IndexKey() override {
+    unsigned char bytes[32];
+    int ok = c_.index_key(c_.user, bytes);
+    std::string key;
+    if (ok == 1) key.assign(reinterpret_cast<char *>(bytes), sizeof bytes);
+    iya::tokencache::Wipe(bytes, sizeof bytes);
+    if (ok != 1) throw iya::OidcError("config", "the cache key provider has no index key");
+    return key;
+  }
+
+ private:
+  iya_oidc_cache_keys c_;
 };
 
 struct TxnWrap {
@@ -721,9 +777,83 @@ int iya_oidc_set_session_store(iya_oidc_rp *rp, const iya_oidc_session_store *st
     iya::OidcError e("config", "a session store needs get, put and remove");
     return FailOidc(err, e);
   }
-  if (store) wrap->rp->SetSessionStore(std::make_shared<CSessionStore>(*store));
+  if (store) wrap->rp->SetSessionStore(std::make_shared<CSessionStore>(*store, nullptr));
   else wrap->rp->SetSessionStore(nullptr);
   return IYA_OIDC_OK;
+}
+
+int iya_oidc_set_session_store_cas(iya_oidc_rp *rp, const iya_oidc_session_store *store,
+                                   iya_oidc_session_cas_fn compare_and_set, iya_oidc_error *err) {
+  auto *wrap = reinterpret_cast<RpWrap *>(rp);
+  if (!wrap || !wrap->rp) {
+    iya::OidcError e("config", "relying party is null");
+    return FailOidc(err, e);
+  }
+  if (!store || !store->get || !store->put || !store->remove || !compare_and_set) {
+    iya::OidcError e("config", "a session store needs get, put, remove and compare_and_set");
+    return FailOidc(err, e);
+  }
+  wrap->rp->SetSessionStore(std::make_shared<CSessionStore>(*store, compare_and_set));
+  return IYA_OIDC_OK;
+}
+
+int iya_oidc_set_cache_keys(iya_oidc_rp *rp, const iya_oidc_cache_keys *keys, iya_oidc_error *err) {
+  auto *wrap = reinterpret_cast<RpWrap *>(rp);
+  if (!wrap || !wrap->rp) {
+    iya::OidcError e("config", "relying party is null");
+    return FailOidc(err, e);
+  }
+  if (keys && (!keys->current || !keys->by_id || !keys->index_key)) {
+    iya::OidcError e("config", "a cache key provider needs current, by_id and index_key");
+    return FailOidc(err, e);
+  }
+  if (keys) wrap->rp->SetCacheKeyProvider(std::make_shared<CCacheKeys>(*keys));
+  else wrap->rp->SetCacheKeyProvider(nullptr);
+  return IYA_OIDC_OK;
+}
+
+char *iya_oidc_session_store_key(iya_oidc_rp *rp, const char *session_id) {
+  auto *wrap = reinterpret_cast<RpWrap *>(rp);
+  if (!wrap || !wrap->rp) return nullptr;
+  try {
+    return Dup(wrap->rp->SessionStoreKey(Str(session_id)));
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "oidc: config: %s\n", e.what());
+    return nullptr;
+  }
+}
+
+int iya_oidc_sessions_remove_of(iya_oidc_rp *rp, const char *kind, const char *value, size_t *removed,
+                                iya_oidc_error *err) {
+  if (removed) *removed = 0;
+  try {
+    auto *wrap = reinterpret_cast<RpWrap *>(rp);
+    if (!wrap || !wrap->rp) {
+      iya::OidcError e("config", "relying party is null");
+      return FailOidc(err, e);
+    }
+    size_t n = wrap->rp->RemoveSessionsOf(Str(kind), Str(value));
+    if (removed) *removed = n;
+    return IYA_OIDC_OK;
+  } catch (const iya::OidcError &e) {
+    return FailOidc(err, e);
+  } catch (const std::exception &e) {
+    return FailOther(err, e);
+  }
+}
+
+void iya_oidc_index_sessions(iya_oidc_rp *rp, int on) {
+  auto *wrap = reinterpret_cast<RpWrap *>(rp);
+  if (wrap && wrap->rp) wrap->rp->IndexSessionsForSignals(on != 0);
+}
+
+int iya_oidc_harden_process(unsigned flags, iya_oidc_error *err) {
+  try {
+    iya::HardenProcess(flags);
+    return IYA_OIDC_OK;
+  } catch (const iya::OidcError &e) {
+    return FailOidc(err, e);
+  }
 }
 
 int iya_oidc_resource_request(iya_oidc_rp *rp, const char *method, const char *url, const char *access_token,
