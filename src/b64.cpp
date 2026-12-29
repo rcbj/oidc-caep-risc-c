@@ -72,6 +72,11 @@ std::vector<uint8_t> Decode(const std::string &value, int (*val)(char), bool pad
     i += 4;
   }
   size_t rem = in.size() - i;
+  // Decoded strictly: the unused low bits of a last partial block must be
+  // zero (RFC 4648 section 3.5; RFC 7515 section 2), so a value has one
+  // spelling.
+  if ((rem == 2 && (val(in[i + 1]) & 0x0F) != 0) || (rem == 3 && (val(in[i + 2]) & 0x03) != 0))
+    throw std::runtime_error(what + " is not base64url");
   if (rem == 2) {
     int a = val(in[i]), b = val(in[i + 1]);
     uint32_t v = (uint32_t(a) << 18) | (uint32_t(b) << 12);

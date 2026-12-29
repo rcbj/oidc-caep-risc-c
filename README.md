@@ -170,7 +170,7 @@ The embedded PEP's C++ and C API (`docs/remote-pep.md`, *Decide*): `RelyingParty
 
 ## Signature and encryption algorithms
 
-What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md). [Which library carries each algorithm](docs/algorithms.md#which-library-carries-each-algorithm) lists the provider of each: [libjwt](https://github.com/benmcollins/libjwt) 3.8.0 (MPL-2.0) verifies JWS and decrypts RSA-OAEP-256 and ECDH-ES JWE, and this library's own code on OpenSSL 3.5 carries the post-quantum rows, ML-KEM and HPKE JWE, and signing. libjwt is found through pkg-config; where the system does not package 3.8.0 or later, `scripts/build-crypto-deps.sh <prefix>` builds it from its release archive, pinned and checksummed, as the Docker image does, and `PKG_CONFIG_PATH=<prefix>/lib/pkgconfig` lets CMake and Conan find it.
 
 ## Tests
 
@@ -212,7 +212,7 @@ The demo image build copies `demo/` after compiling, and `.dockerignore` admits 
 |---|---|
 | `include/iya/oidc.hpp` | C++ classes. The protocol implementation. |
 | `include/iya_oidc.h` | `extern "C"` ABI over those classes. |
-| `src` | The only implementation. JSON, HTTP/1.1, and OpenSSL. |
+| `src` | The only implementation. JSON, HTTP/1.1, OpenSSL, and libjwt through `src/crypto_table.cpp`. |
 | `tests` | C tests of the relying party and Shared Signals cases, plus one C++ smoke test. Both link `iya_oidc`. |
 | `demo` | `demo/main.cpp` and `demo/public/`. Config is `demo/oidc.json`. |
 | `scripts/configure_iya_sts.py` | Registers the confidential client on iya-sts and writes the listener CA trust chain where `tlsCa` names it. Loopback redirects follow the running container's `PORT`, then the shell `PORT`. Each `/admin-api` operation the index (`GET /admin-api`) marks for a transaction (`roles/add-member`, `users/set-password`) is sent with an `Iya-Transaction-ID`, created just before with the script's own token and used once, so the script runs against a product-mode iya-sts (`transactions.enforce` on). An iya-sts that cannot create one for a program (before rcbj/iya-sts#2761) gets the call without it; if that call is then refused with `transaction_required`, the script stops and says to run a newer iya-sts or set the realm's `transactions.enforce` to `warn`. The identifier is never printed. |
