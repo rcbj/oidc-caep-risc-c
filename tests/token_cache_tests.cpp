@@ -759,16 +759,17 @@ int IndexPrunesGone() {
   return 0;
 }
 
-// The second Get of one key after it is armed runs a hook first: the re-read
-// after a refresh answered invalid_grant.
-class SecondGetStore : public SharedStore {
+// The third Get of one key after it is armed runs a hook first: the re-read
+// after a refresh answered invalid_grant (the first two are the read and the
+// re-check under the refresh lock).
+class ThirdGetStore : public SharedStore {
  public:
   using SharedStore::SharedStore;
   std::string key;
   std::function<void()> hook;
   int seen = 0;
   bool Get(const std::string &id, iya::SessionTokens &out) override {
-    if (hook && id == key && ++seen == 2) {
+    if (hook && id == key && ++seen == 3) {
       auto run = std::move(hook);
       hook = nullptr;
       run();
@@ -786,7 +787,7 @@ int InvalidGrantNewGeneration() {
   auto one = iya::RelyingParty::Create(config);
   auto two = iya::RelyingParty::Create(config);
   auto backing = std::make_shared<Backing>();
-  auto store = std::make_shared<SecondGetStore>(backing, true);
+  auto store = std::make_shared<ThirdGetStore>(backing, true);
   one->SetSessionStore(store);
   two->SetSessionStore(std::make_shared<SharedStore>(backing, true));
   iya_test_provider_set_expires_in(provider.stub, 20);
