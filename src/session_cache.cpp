@@ -125,8 +125,8 @@ std::string ClaimOf(const std::string &claims_json, const char *name) {
   }
 }
 
-// email_verified is exactly true (the JSON boolean, or the string "true"
-// some providers send).
+// email_verified is the JSON boolean true; anything else (the string
+// "true" included) is not verified.
 bool EmailVerified(const std::string &claims_json) {
   if (claims_json.empty()) return false;
   try {

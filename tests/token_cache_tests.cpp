@@ -711,6 +711,12 @@ int IndexKinds() {
   tokens.subject = "user-v";
   tokens.claims_json = "{\"email\":\"verified@example.com\",\"email_verified\":true}";
   rp->PutSession("V-1", tokens);
+  tokens.subject = "user-s";
+  tokens.claims_json = "{\"email\":\"stringly@example.com\",\"email_verified\":\"true\"}";
+  rp->PutSession("S-1", tokens);
+  if (rp->RemoveSessionsOf("email", "stringly@example.com") != 0)
+    return Fail("an email verified only by the string \"true\" was indexed");
+  if (!Has(backing, rp->SessionStoreKey("S-1"))) return Fail("a string-verified email's session was removed");
   if (rp->RemoveSessionsOf("email", "unverified@example.com") != 0) return Fail("an unverified email was indexed");
   if (!Has(backing, rp->SessionStoreKey("U-1"))) return Fail("an unverified email's session was removed");
   if (rp->RemoveSessionsOf("email", "verified@example.com") != 1) return Fail("a verified email was not indexed");
