@@ -293,6 +293,11 @@ void SessionCache::SetKeys(std::shared_ptr<CacheKeyProvider> keys) {
   app_keys_ = std::move(keys);
 }
 
+double SessionCache::AbsoluteLifetimeSec() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return settings_.absolute_lifetime_sec;
+}
+
 void SessionCache::Configure(const Settings &settings) {
   std::lock_guard<std::mutex> lock(mu_);
   settings_ = settings;

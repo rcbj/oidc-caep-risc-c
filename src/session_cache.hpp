@@ -43,6 +43,7 @@ class SessionCache {
   void SetStore(std::shared_ptr<SessionStore> store);
   void SetKeys(std::shared_ptr<CacheKeyProvider> keys);
   void Configure(const Settings &settings);
+  double AbsoluteLifetimeSec() const;
   void SetIndex(bool on);
 
   std::string Slot(const std::string &session_id) const;

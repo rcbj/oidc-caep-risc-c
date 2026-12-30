@@ -25,6 +25,7 @@
 #include "http.hpp"
 #include "json.hpp"
 #include "util.hpp"
+#include "retry_deadline.hpp"
 
 namespace iya {
 namespace {
@@ -516,7 +517,7 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
   static constexpr double kRetryBudgetSec = 2;
   bool retry_budget_noted = false;
   int retry_clock_tolerance_sec = 60;
-  int local_retry_deadline_sec = 86400;
+  int local_retry_deadline_sec = 0;
   struct LocalRetry {
     std::string event;
     SubjectFields subject;
@@ -528,7 +529,7 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
     // could not be read then): the cut-off alone decides.
     bool captured = false;
     std::map<std::string, std::string> only;
-    // Past this (seconds since the epoch; 0: none) the removal is dropped.
+    // Past this (seconds since the epoch) the removal is dropped.
     double deadline = 0;
   };
   std::deque<LocalRetry> local_retry;
@@ -863,7 +864,8 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
   }
 
   void KeepLocally(const std::string &event, const SubjectFields &subject, double created_at_or_before,
-                   bool captured, std::map<std::string, std::string> only) {
+                   bool captured, std::map<std::string, std::string> only, double first_failed_at) {
+    double lifetime = relying_party ? relying_party->SessionAbsoluteLifetimeSec() : 0;
     std::lock_guard<std::mutex> lock(mu);
     if (retry_max == 0) return;
     while (local_retry.size() >= retry_max) {
@@ -871,7 +873,8 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
       Note("oidc: error: the local list of session token cache removals to retry is full (" +
            std::to_string(retry_max) + "); the oldest was dropped");
     }
-    double deadline = local_retry_deadline_sec > 0 ? NowSec() + local_retry_deadline_sec : 0;
+    double deadline =
+        first_failed_at + iya::detail::LocalRetryDeadlineSec(local_retry_deadline_sec, removal_retry_sec, lifetime);
     local_retry.push_back(LocalRetry{event, subject, created_at_or_before, captured, std::move(only), deadline});
   }
 
@@ -898,10 +901,10 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
                            kRetryBudgetSec)
         break;
       auto &one = batch[tried];
-      if (one.deadline > 0 && NowSec() >= one.deadline) {
+      if (NowSec() >= one.deadline) {
         // Dropped, and said once.
-        Note("oidc: error: a session token cache removal from a Shared Signals event was retried for " +
-             std::to_string(local_retry_deadline_sec) + " s without succeeding; it is dropped");
+        Note("oidc: error: a session token cache removal from a Shared Signals event was still failing at its "
+             "deadline; it is dropped");
         continue;
       }
       RelyingParty::SessionRemoval pass;
@@ -1043,7 +1046,7 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
             // keep trying here, so the transmitter is not asked forever.
             refuse = true;
             event.cached_sessions_retried_locally = true;
-            KeepLocally(ev.first, subject, cut, captured, std::move(only));
+            KeepLocally(ev.first, subject, cut, captured, std::move(only), first_at);
             Note(std::string("oidc: error: the session token cache entries a Shared Signals event ends could not be "
                              "removed for ") +
                  std::to_string(removal_retry_sec) + " s; the SET is refused and the removal is retried on every "

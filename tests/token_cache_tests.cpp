@@ -34,6 +34,7 @@
 #include <thread>
 #include <vector>
 
+#include "retry_deadline.hpp"
 #include "token_cache.hpp"
 
 namespace {
@@ -1345,6 +1346,32 @@ int UnverifiedEmailIsNotTaken() {
   return 0;
 }
 
+// The deadline: configured, or the bound plus the absolute lifetime (30
+// days when off) plus 60 s, from the first failure. Just before it the
+// removal is still retried.
+int LocalRetryDeadlineBoundary() {
+  using iya::detail::LocalRetryDeadlineSec;
+  if (LocalRetryDeadlineSec(0, 900, 2592000) != 900 + 2592000 + 60) return Fail("derived deadline");
+  if (LocalRetryDeadlineSec(0, 900, 3600) != 900 + 3600 + 60) return Fail("derived from the lifetime");
+  if (LocalRetryDeadlineSec(0, 900, 0) != 900 + 2592000 + 60) return Fail("lifetime off is 30 days");
+  if (LocalRetryDeadlineSec(5, 900, 3600) != 5) return Fail("a configured deadline");
+  iya::SignalsReceiver::Options defaults;
+  if (defaults.local_retry_deadline_sec != 0) return Fail("the default is not derived");
+  DownRig rig([](iya::SignalsReceiver::Options &o) {
+    o.removal_retry_sec = 0;
+    o.local_retry_deadline_sec = 3;
+  });
+  rig.Session("B-1", "user-bd");
+  rig.failing->down = true;
+  rig.Deliver("user-bd");
+  rig.rx->PollOnce();  // fails: refused, on the local list
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+  rig.failing->down = false;
+  rig.rx->PollOnce();  // before the deadline: retried, and removed
+  if (Has(rig.backing, rig.signer->SessionStoreKey("B-1"))) return Fail("a removal before its deadline did not run");
+  return 0;
+}
+
 // A redelivery inside the window uses the same cut-off as a retry: a
 // sign-in made after the event (and its first failed delivery) survives it.
 int RedeliveryKeepsLaterSignIn() {
@@ -1716,6 +1743,7 @@ int main(int argc, char **argv) {
       {"tc_RedeliveryKeepsLaterSignIn", RedeliveryKeepsLaterSignIn},
       {"tc_RetryRemovesOnlyCapturedSignIns", RetryRemovesOnlyCapturedSignIns},
       {"tc_LocalRetryDeadlineDrops", LocalRetryDeadlineDrops},
+      {"tc_LocalRetryDeadlineBoundary", LocalRetryDeadlineBoundary},
       {"tc_UnverifiedEmailIsNotTaken", UnverifiedEmailIsNotTaken},
       {"tc_SignOutWithKeysDown", SignOutWithKeysDown},
       {"tc_Lifetimes", Lifetimes},

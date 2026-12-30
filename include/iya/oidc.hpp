@@ -345,6 +345,8 @@ class RelyingParty {
   // The key the store holds a session under: base64url HMAC-SHA-256 under
   // the provider's index key, or SHA-256 without one. Not a secret.
   std::string SessionStoreKey(const std::string &session_id) const;
+  // tokenCache.absoluteLifetimeSec (0: off).
+  double SessionAbsoluteLifetimeSec() const;
   // Writes the subject, sid and email indexes the Shared Signals removal
   // reads. On when a SignalsReceiver is built for this relying party, or with
   // tokenCache.sharedSignalsIndex; turn it on in every process that signs
@@ -502,9 +504,11 @@ class SignalsReceiver {
     // much, so a person who signed in again after the event keeps that
     // session. Default 60.
     int retry_clock_tolerance_sec = 60;
-    // How long a removal stays on that list: past it, the removal is dropped
-    // and one error line is written. 0: no deadline. Default 86400 (a day).
-    int local_retry_deadline_sec = 86400;
+    // How long after its SET's first failure a removal stays on that list:
+    // past it, the removal is dropped and one error line is written. 0 (the
+    // default): removal_retry_sec plus the relying party's absolute session
+    // lifetime (30 days when that is off) plus 60 s.
+    int local_retry_deadline_sec = 0;
   };
 
   ~SignalsReceiver();

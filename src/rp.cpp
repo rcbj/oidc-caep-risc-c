@@ -2127,6 +2127,8 @@ void RelyingParty::SetCacheKeyProvider(std::shared_ptr<CacheKeyProvider> keys) {
   impl_->cache.SetKeys(std::move(keys));
 }
 
+double RelyingParty::SessionAbsoluteLifetimeSec() const { return impl_->cache.AbsoluteLifetimeSec(); }
+
 std::string RelyingParty::SessionStoreKey(const std::string &session_id) const {
   return impl_->cache.Slot(session_id);
 }
