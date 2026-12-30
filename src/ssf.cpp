@@ -522,8 +522,16 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
     // Only sessions signed in at or before this (the SET's iat, or its
     // arrival, plus the tolerance) are ended by a retry.
     double created_at_or_before = 0;
+    // The entries left at the first failure, with their sign-in markers;
+    // only these go, while they carry the same marker. Unknown (an index
+    // could not be read then): the cut-off alone decides.
+    bool captured = false;
+    std::map<std::string, std::string> only;
   };
   std::deque<LocalRetry> local_retry;
+  // Per SET (jti) and event type, what its first failed removal left:
+  // bounded and evicted with first_failure.
+  std::map<std::string, std::map<std::string, std::map<std::string, std::string>>> captured_at_first_failure;
   std::map<std::string, std::vector<std::function<void(const SignalEvent &)>>> handlers;
   std::shared_ptr<Flight> inflight;
   // One Add or Remove Subject decision per subject at a time (Reconcile).
@@ -795,6 +803,7 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
         std::string gone = first_failure_order.front();
         first_failure_order.pop_front();
         first_failure.erase(gone);
+        captured_at_first_failure.erase(gone);
         if (evicted_order.size() >= retry_max) {
           evicted_failures.erase(evicted_order.front());
           evicted_order.pop_front();
@@ -822,12 +831,33 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
     std::lock_guard<std::mutex> lock(mu);
     if (evicted_failures.erase(jti))
       evicted_order.erase(std::remove(evicted_order.begin(), evicted_order.end(), jti), evicted_order.end());
+    captured_at_first_failure.erase(jti);
     if (first_failure.erase(jti) == 0) return;
     first_failure_order.erase(std::remove(first_failure_order.begin(), first_failure_order.end(), jti),
                               first_failure_order.end());
   }
 
-  void KeepLocally(const std::string &event, const SubjectFields &subject, double created_at_or_before) {
+  // What jti's first failed removal left. A first failure records pass's
+  // list (when complete) and returns it; a later one returns the first.
+  bool CapturedAtFirstFailure(const std::string &jti, const std::string &event, bool first,
+                              const RelyingParty::SessionRemoval &pass, std::map<std::string, std::string> &out) {
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = captured_at_first_failure.find(jti);
+    if (it != captured_at_first_failure.end()) {
+      auto one = it->second.find(event);
+      if (one != it->second.end()) {
+        out = one->second;
+        return true;
+      }
+    }
+    if (!first || !pass.listed) return false;
+    out = pass.failed;
+    if (first_failure.count(jti)) captured_at_first_failure[jti][event] = pass.failed;
+    return true;
+  }
+
+  void KeepLocally(const std::string &event, const SubjectFields &subject, double created_at_or_before,
+                   bool captured, std::map<std::string, std::string> only) {
     std::lock_guard<std::mutex> lock(mu);
     if (retry_max == 0) return;
     while (local_retry.size() >= retry_max) {
@@ -835,7 +865,7 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
       Note("oidc: error: the local list of session token cache removals to retry is full (" +
            std::to_string(retry_max) + "); the oldest was dropped");
     }
-    local_retry.push_back(LocalRetry{event, subject, created_at_or_before});
+    local_retry.push_back(LocalRetry{event, subject, created_at_or_before, captured, std::move(only)});
   }
 
   // Tries removals from the front of the local list: at most kRetryBatch, or
@@ -862,7 +892,10 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
         break;
       auto &one = batch[tried];
       try {
-        relying_party->RemoveSessionsForSignal(one.event, one.subject, one.created_at_or_before);
+        RelyingParty::SessionRemoval pass;
+        pass.created_at_or_before = one.created_at_or_before;
+        if (one.captured) pass.only = &one.only;
+        relying_party->RemoveSessionsForSignal(one.event, one.subject, pass);
       } catch (...) {
         // Logged once, when it was put on the list; it stays there.
         failed.push_back(std::move(one));
@@ -962,21 +995,28 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
         // arrival), plus the tolerance.
         double since = has_iat ? iat : arrived;
         double failed_at = 0;
-        if (FirstFailure(jti, failed_at) && failed_at < since) since = failed_at;
+        const bool failed_before = FirstFailure(jti, failed_at);
+        if (failed_before && failed_at < since) since = failed_at;
         if (arrived < since) since = arrived;
         const double cut = since + retry_clock_tolerance_sec;
-        size_t removed_now = 0;
+        RelyingParty::SessionRemoval pass;
+        pass.created_at_or_before = cut;
         try {
-          relying_party->RemoveSessionsForSignal(ev.first, subject, cut, &removed_now);
-          event.cached_sessions_removed = removed_now;
+          relying_party->RemoveSessionsForSignal(ev.first, subject, pass);
+          event.cached_sessions_removed = pass.removed;
         } catch (const std::exception &e) {
-          event.cached_sessions_removed = removed_now;
+          event.cached_sessions_removed = pass.removed;
           event.cached_sessions_error = e.what();
           double first_at = arrived;
           // Past the bound by its own iat too, however it was remembered (a
           // jti pushed out of every count gets no fresh window this way).
           bool stale = has_iat && arrived - iat >= removal_retry_sec;
           if (!StillRedelivering(jti, first_at)) stale = true;
+          // Within the bound an entry that cannot be read is never removed;
+          // what this first failure leaves is what a retry past the bound
+          // may remove.
+          std::map<std::string, std::string> only;
+          bool captured = CapturedAtFirstFailure(jti, ev.first, !failed_before, pass, only);
           if (!stale) {
             retry = true;
           } else {
@@ -984,7 +1024,7 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
             // keep trying here, so the transmitter is not asked forever.
             refuse = true;
             event.cached_sessions_retried_locally = true;
-            KeepLocally(ev.first, subject, cut);
+            KeepLocally(ev.first, subject, cut, captured, std::move(only));
             Note(std::string("oidc: error: the session token cache entries a Shared Signals event ends could not be "
                              "removed for ") +
                  std::to_string(removal_retry_sec) + " s; the SET is refused and the removal is retried on every "

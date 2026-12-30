@@ -129,6 +129,8 @@ struct EndSessionOptions {
 // lifetime are checked against (docs/token-cache.md).
 // generation is random per sign-in and kept across refreshes, so an entry
 // re-created after a sign-out never compares equal to the one it replaced.
+// An encrypted entry carries it outside the envelope too, as its sign-in
+// marker: random, and readable without the key.
 struct SessionTokens {
   std::string access_token;
   std::string token_type;
@@ -363,14 +365,33 @@ class RelyingParty {
   // (seconds since the epoch); a session whose sign-in time is not known
   // (stored by an earlier version) counts as covered and is removed. What the
   // receiver uses when it retries a removal some time after the event.
-  // removed_so_far (when given) has the number removed added to it, also
-  // when the call then throws, so a partial removal is still counted. With a
-  // cut-off, an entry that cannot be read (its key unknown here, or the key
-  // service not answering) is left in place and the call throws at the end.
-  size_t RemoveSessionsOf(const std::string &kind, const std::string &value, double created_at_or_before,
-                          size_t *removed_so_far = nullptr);
+  // With a cut-off, an entry that cannot be read (its key unknown here, or
+  // the key service not answering) is left in place and the call throws at
+  // the end.
+  size_t RemoveSessionsOf(const std::string &kind, const std::string &value, double created_at_or_before);
   size_t RemoveSessionsForSignal(const std::string &event_type, const SubjectFields &subject,
-                                 double created_at_or_before, size_t *removed_so_far = nullptr);
+                                 double created_at_or_before);
+  // One removal pass, as the receiver runs it (docs/token-cache.md).
+  struct SessionRemoval {
+    // In: the cut-off, as above (0: none).
+    double created_at_or_before = 0;
+    // In: when set (a retry past the redelivery bound), only these entries
+    // go (store key to sign-in marker, the entry's generation), and only
+    // while they still carry that marker; any other entry is kept. An empty
+    // marker (not known) falls back to the cut-off.
+    const std::map<std::string, std::string> *only = nullptr;
+    // Out: entries removed, counted also when the call throws.
+    size_t removed = 0;
+    // Out: the entries whose removal failed, with their markers (empty when
+    // the entry could not be read at all).
+    std::map<std::string, std::string> failed;
+    // Out: false when an index could not be read, so failed is not the
+    // whole list of what is left.
+    bool listed = true;
+  };
+  size_t RemoveSessionsOf(const std::string &kind, const std::string &value, SessionRemoval &pass);
+  size_t RemoveSessionsForSignal(const std::string &event_type, const SubjectFields &subject,
+                                 SessionRemoval &pass);
 
   // A request to a resource server with an access token from this relying party:
   // Bearer, or DPoP with a proof (and one retry on a use_dpop_nonce challenge).

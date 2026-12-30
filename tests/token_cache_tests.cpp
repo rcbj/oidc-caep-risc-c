@@ -1225,6 +1225,95 @@ int RetryWithKeysDownKeepsLaterSignIn() {
   return 0;
 }
 
+// Keys whose current id can change, and which know only some ids.
+class SwitchKeys : public iya::CacheKeyProvider {
+ public:
+  std::mutex mu;
+  std::string current = "k1";
+  std::set<std::string> known = {"k1", "k2"};
+  void Current(std::string &kid, std::string &key) override {
+    std::lock_guard<std::mutex> lock(mu);
+    kid = current;
+    key = Key(current == "k1" ? '1' : '2');
+  }
+  bool ById(const std::string &kid, std::string &key) override {
+    std::lock_guard<std::mutex> lock(mu);
+    if (!known.count(kid)) return false;
+    key = Key(kid == "k1" ? '1' : '2');
+    return true;
+  }
+  std::string IndexKey() override { return Key('x'); }
+};
+
+// Past the bound, a retry removes an entry this process cannot read only
+// when it was left at the first failure and still carries the same sign-in
+// marker; a sign-in made since (a new entry, or the same session id signed
+// in again) is kept.
+int RetryRemovesOnlyCapturedSignIns() {
+  Provider provider;
+  iya_test_tx *tx = iya_test_tx_start();
+  auto signer_keys = std::make_shared<SwitchKeys>();
+  auto watcher_keys = std::make_shared<SwitchKeys>();
+  watcher_keys->known = {"k1"};
+  auto signer = iya::RelyingParty::Create(provider.Config());
+  auto watcher = iya::RelyingParty::Create(provider.Config());
+  auto backing = std::make_shared<Backing>();
+  signer->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  watcher->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  signer->SetCacheKeyProvider(signer_keys);
+  watcher->SetCacheKeyProvider(watcher_keys);
+  signer->IndexSessionsForSignals(true);
+  iya::SessionTokens tokens;
+  tokens.access_token = "at";
+  tokens.token_type = "Bearer";
+  tokens.has_expires = true;
+  tokens.expires_at = 4102444800;
+  auto put = [&](const char *id, const char *who, const char *kid) {
+    {
+      std::lock_guard<std::mutex> lock(signer_keys->mu);
+      signer_keys->current = kid;
+    }
+    tokens.subject = who;
+    signer->PutSession(id, tokens);
+  };
+  // Under k2 (unknown to the watcher), then one under k1, which reseals the
+  // index under k1 so the watcher can read the list.
+  put("C-gone", "user-ca", "k2");
+  put("C-again", "user-cb", "k2");
+  put("C-read-a", "user-ca", "k1");
+  put("C-read-b", "user-cb", "k1");
+  iya::SignalsReceiver::Options opts;
+  opts.headers = [] { return std::map<std::string, std::string>{{"Authorization", "Bearer app-token"}}; };
+  opts.poll_interval_ms = 60000;
+  opts.relying_party = watcher.get();
+  opts.removal_retry_sec = 0;
+  auto rx = iya::SignalsReceiver::New(
+      iya_test_tx_url(tx), [](const std::vector<std::string> &, const iya::SignalEvent &) {}, opts);
+  rx->Start();
+  for (int i = 0; i < 300 && iya_test_tx_polls(tx) < 1; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  for (const char *who : {"user-ca", "user-cb"}) {
+    std::string subject = "{\"format\":\"iss_sub\",\"iss\":\"" + std::string(iya_test_tx_url(tx)) + "\",\"sub\":\"" + who + "\"}";
+    iya_oidc_string_free(iya_test_tx_deliver(tx, iya::EventURI("accountDisabled"), subject.c_str(), nullptr, 0));
+  }
+  rx->PollOnce();  // fails on the k2 entries: refused, on the local list
+  if (Has(backing, signer->SessionStoreKey("C-read-a")) || Has(backing, signer->SessionStoreKey("C-read-b")))
+    return Fail("a readable entry the event covers was not removed");
+  if (!Has(backing, signer->SessionStoreKey("C-gone"))) return Fail("an unreadable entry went at the first failure");
+  // Since then: C-again signed in afresh, and a new sign-in, both under k2.
+  put("C-again", "user-cb", "k2");
+  put("C-new", "user-ca", "k2");
+  put("C-index", "user-ca", "k1");  // keeps user-ca's index readable
+  put("C-index-b", "user-cb", "k1");
+  rx->PollOnce();
+  if (Has(backing, signer->SessionStoreKey("C-gone"))) return Fail("the captured entry was not removed past the bound");
+  if (!Has(backing, signer->SessionStoreKey("C-again"))) return Fail("a session signed in again was removed");
+  if (!Has(backing, signer->SessionStoreKey("C-new"))) return Fail("a later sign-in was removed");
+  rx->Stop();
+  rx.reset();
+  iya_test_tx_free(tx);
+  return 0;
+}
+
 // A redelivery inside the window uses the same cut-off as a retry: a
 // sign-in made after the event (and its first failed delivery) survives it.
 int RedeliveryKeepsLaterSignIn() {
@@ -1594,6 +1683,7 @@ int main(int argc, char **argv) {
       {"tc_OldIatIsPastWindow", OldIatIsPastWindow},
       {"tc_RetryWithKeysDownKeepsLaterSignIn", RetryWithKeysDownKeepsLaterSignIn},
       {"tc_RedeliveryKeepsLaterSignIn", RedeliveryKeepsLaterSignIn},
+      {"tc_RetryRemovesOnlyCapturedSignIns", RetryRemovesOnlyCapturedSignIns},
       {"tc_SignOutWithKeysDown", SignOutWithKeysDown},
       {"tc_Lifetimes", Lifetimes},
       {"tc_SignalsRemoveExactly", SignalsRemoveExactly},

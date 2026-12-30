@@ -374,6 +374,10 @@ bool SessionCache::Encode(const View &v, const std::string &ns, const std::strin
     }
     tokencache::Wipe(text);
     out.token_type = kSealedSessionType;
+    // A session's sign-in marker (random, kept across refreshes and
+    // re-seals) outside the envelope, so a removal retried past the bound
+    // can tell the sign-in it captured from a later one without the key.
+    if (plain_type.empty()) out.generation = Sprint(plain.find("generation"));
     return true;
   }
   if (plain_type.empty()) return SessionTokensFromJSON(plain, out);
