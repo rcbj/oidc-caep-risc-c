@@ -12,6 +12,8 @@
 #include <filesystem>
 #include <mutex>
 #include <set>
+#include <functional>
+#include <exception>
 #include <optional>
 #include <utility>
 
@@ -2121,6 +2123,7 @@ size_t RelyingParty::RemoveSessionsOf(const std::string &kind, const std::string
   std::vector<std::string> slots = impl_->cache.Indexed(kind, value, index_slot, index_stored);
   size_t removed = 0;
   std::vector<std::string> gone;
+  bool unreadable = false;
   for (const auto &slot_key : slots) {
     KeyedSlots<SessionSlot>::Hold slot(impl_->session_slots, slot_key);
     std::lock_guard<std::mutex> lock(slot->state);
@@ -2128,12 +2131,20 @@ size_t RelyingParty::RemoveSessionsOf(const std::string &kind, const std::string
     SessionTokens stored;
     bool loaded = false;
     bool threw = false;
+    bool kept = false;
     // The entry goes whatever reading it does: a key provider that cannot
     // answer must not keep a revoked session.
     try {
-      loaded = impl_->cache.Load(slot_key, entry, stored, false);
+      loaded = impl_->cache.Load(slot_key, entry, stored, false, &kept);
     } catch (const std::exception &) {
       threw = true;
+    }
+    // Under a key this process does not have: left in place (and in the
+    // index) for a process that has it, or for a redelivery; the pass goes
+    // on, and fails once at the end.
+    if (kept) {
+      unreadable = true;
+      continue;
     }
     // Signed in after the cut-off: a later sign-in the event cannot be about.
     // An unknown sign-in time (0) is covered.
@@ -2144,6 +2155,7 @@ size_t RelyingParty::RemoveSessionsOf(const std::string &kind, const std::string
     gone.push_back(slot_key);
   }
   if (!gone.empty()) impl_->cache.Unindex(index_slot, gone);
+  if (unreadable) throw OidcError("config", "a session the event names could not be read");
   return removed;
 }
 
@@ -2163,28 +2175,44 @@ size_t RelyingParty::RemoveSessionsForSignal(const std::string &event_type, cons
   bool session = event_type == EventURI("sessionRevoked");
   if (!whole && !session) return 0;
   if (session && !subject.idp_session.empty()) return RemoveSessionsOf("sid", subject.idp_session, cut);
+  // Every part is tried, whatever an earlier one did; the first failure is
+  // thrown once at the end, so what could be removed is removed now and a
+  // redelivery finds only what is left.
   size_t removed = 0;
-  if (!subject.person.empty()) removed += RemoveSessionsOf("sub", subject.person, cut);
-  if (!subject.email.empty()) removed += RemoveSessionsOf("email", subject.email, cut);
+  std::exception_ptr failed;
+  auto part = [&](const std::function<size_t()> &fn) {
+    try {
+      removed += fn();
+    } catch (...) {
+      if (!failed) failed = std::current_exception();
+    }
+  };
+  if (!subject.person.empty()) part([&] { return RemoveSessionsOf("sub", subject.person, cut); });
+  if (!subject.email.empty()) part([&] { return RemoveSessionsOf("email", subject.email, cut); });
   if (subject.person.empty() && subject.email.empty() && !subject.idp_session.empty()) {
     // An account-wide event that names only a session: every session of the
-    // people that session belongs to.
-    std::string index_slot;
-    SessionTokens index_stored;
+    // people that session belongs to. A session there that cannot be read
+    // here has an unknown person, so the pass fails at the end.
     std::set<std::string> people;
-    for (const auto &slot_key : impl_->cache.Indexed("sid", subject.idp_session, index_slot, index_stored)) {
-      SessionTokens entry;
-      SessionTokens stored;
-      bool kept = false;
-      if (impl_->cache.Load(slot_key, entry, stored, false, &kept) && !entry.subject.empty())
-        people.insert(entry.subject);
-      // There, and not readable here: whose it is is unknown, so this is a
-      // failed removal (the SET is delivered again), never "nobody's".
-      if (kept) throw OidcError("config", "a session the event names could not be read");
-    }
-    removed += RemoveSessionsOf("sid", subject.idp_session, cut);
-    for (const auto &person : people) removed += RemoveSessionsOf("sub", person, cut);
+    part([&]() -> size_t {
+      std::string index_slot;
+      SessionTokens index_stored;
+      bool unreadable = false;
+      for (const auto &slot_key : impl_->cache.Indexed("sid", subject.idp_session, index_slot, index_stored)) {
+        SessionTokens entry;
+        SessionTokens stored;
+        bool kept = false;
+        if (impl_->cache.Load(slot_key, entry, stored, false, &kept) && !entry.subject.empty())
+          people.insert(entry.subject);
+        if (kept) unreadable = true;
+      }
+      if (unreadable) throw OidcError("config", "a session the event names could not be read");
+      return 0;
+    });
+    part([&] { return RemoveSessionsOf("sid", subject.idp_session, cut); });
+    for (const auto &person : people) part([&] { return RemoveSessionsOf("sub", person, cut); });
   }
+  if (failed) std::rethrow_exception(failed);
   return removed;
 }
 

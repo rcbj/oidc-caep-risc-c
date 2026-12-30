@@ -764,7 +764,7 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
 
   // A removal failed for jti: true while the transmitter may still redeliver
   // it, false once removal_retry_sec has passed since the first failure.
-  bool StillRedelivering(const std::string &jti) {
+  bool StillRedelivering(const std::string &jti, double &first_at) {
     std::lock_guard<std::mutex> lock(mu);
     double now = NowSec();
     auto it = first_failure.find(jti);
@@ -776,6 +776,7 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
       it = first_failure.emplace(jti, now).first;
       first_failure_order.push_back(jti);
     }
+    first_at = it->second;
     return now - it->second < removal_retry_sec;
   }
 
@@ -896,7 +897,8 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
           event.cached_sessions_removed = relying_party->RemoveSessionsForSignal(ev.first, subject);
         } catch (const std::exception &e) {
           event.cached_sessions_error = e.what();
-          if (StillRedelivering(jti)) {
+          double first_at = arrived;
+          if (StillRedelivering(jti, first_at)) {
             retry = true;
           } else {
             // Redelivered for removal_retry_sec already: refuse the SET and
@@ -905,6 +907,9 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
             event.cached_sessions_retried_locally = true;
             double issued = 0;
             if (!AsFloat(payload.find("iat"), issued) || issued <= 0) issued = arrived;
+            // The earlier of the SET's iat and when its first failed delivery
+            // arrived: a later redelivery must not widen what it ends.
+            if (first_at < issued) issued = first_at;
             KeepLocally(ev.first, subject, issued + retry_clock_tolerance_sec);
             Note(std::string("oidc: error: the session token cache entries a Shared Signals event ends could not be "
                              "removed for ") +

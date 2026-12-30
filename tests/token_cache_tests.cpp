@@ -863,9 +863,11 @@ int RemovalRetriedLocally() {
   return 0;
 }
 
-// An account-wide event naming only a session: a session under a key this
-// process does not have makes the removal fail (the SET is not
-// acknowledged), never "nobody's".
+// An account-wide event naming only a session, over two sessions: one this
+// process can read, one under a key it does not have. The pass removes the
+// readable one, leaves the other, tells on_end about both tracked rows it
+// removed, and fails at the end (the SET is not acknowledged). Once the key
+// is here, the redelivery removes the other and is acknowledged.
 int SessionOnlyUnknownKidNotAcked() {
   Provider provider;
   iya_test_tx *tx = iya_test_tx_start();
@@ -895,10 +897,19 @@ int SessionOnlyUnknownKidNotAcked() {
   opts.headers = [] { return std::map<std::string, std::string>{{"Authorization", "Bearer app-token"}}; };
   opts.poll_interval_ms = 60000;
   opts.relying_party = watcher.get();
+  std::mutex mu;
+  std::vector<std::string> told;
   auto rx = iya::SignalsReceiver::New(
-      iya_test_tx_url(tx), [](const std::vector<std::string> &, const iya::SignalEvent &) {}, opts);
+      iya_test_tx_url(tx),
+      [&](const std::vector<std::string> &ids, const iya::SignalEvent &) {
+        std::lock_guard<std::mutex> lock(mu);
+        told.insert(told.end(), ids.begin(), ids.end());
+      },
+      opts);
   rx->Start();
   for (int i = 0; i < 300 && iya_test_tx_polls(tx) < 1; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  rx->Track("T-old", "user-old", "", "S-1");
+  rx->Track("T-new", "user-new", "", "S-1");
   std::string subject = "{\"format\":\"complex\",\"session\":{\"format\":\"opaque\",\"id\":\"S-1\"}}";
   char *jti = iya_test_tx_deliver(tx, iya::EventURI("credentialCompromise"), subject.c_str(), nullptr, 0);
   std::string sent = jti;
@@ -909,6 +920,25 @@ int SessionOnlyUnknownKidNotAcked() {
   for (int i = acks; i < iya_test_tx_ack_count(tx); i++)
     if (sent == iya_test_tx_ack_at(tx, i)) return Fail("a SET naming an unreadable session was acknowledged");
   if (!Has(backing, old_signer->SessionStoreKey("O-1"))) return Fail("the unreadable entry went");
+  if (Has(backing, new_signer->SessionStoreKey("N-1"))) return Fail("the readable entry stayed");
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    std::vector<std::string> got = told;
+    std::sort(got.begin(), got.end());
+    if (got != std::vector<std::string>{"T-new", "T-old"}) return Fail("on_end was not told about the removed rows");
+  }
+  watcher->SetCacheKeyProvider(iya::StaticCacheKeyProvider({{"k2", Key('2')}, {"k1", Key('1')}}, Key('x')));
+  rx->PollOnce();
+  rx->PollOnce();
+  bool acked = false;
+  for (int i = acks; i < iya_test_tx_ack_count(tx); i++)
+    if (sent == iya_test_tx_ack_at(tx, i)) acked = true;
+  if (!acked) return Fail("the redelivered SET was not acknowledged");
+  if (Has(backing, old_signer->SessionStoreKey("O-1"))) return Fail("the redelivery did not remove the other entry");
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    if (told.size() != 2) return Fail("on_end was told twice about a row");
+  }
   rx->Stop();
   rx.reset();
   iya_test_tx_free(tx);
