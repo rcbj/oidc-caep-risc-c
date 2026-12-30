@@ -790,7 +790,12 @@ struct Provider {
     payload.set("nonce", iya::J::str(row.nonce));
     payload.set("email", iya::J::str(row.email));
     // A login hint naming "unverified" signs in with an address the provider has not verified.
-    payload.set("email_verified", iya::J::boolean(row.sub.find("unverified") == std::string::npos));
+    // "unverified" in the sub: false; "strverified": the string "true",
+    // which is not the boolean true.
+    if (row.sub.find("strverified") != std::string::npos)
+      payload.set("email_verified", iya::J::str("true"));
+    else
+      payload.set("email_verified", iya::J::boolean(row.sub.find("unverified") == std::string::npos));
     payload.set("name", iya::J::str("Demo User"));
     payload.set("preferred_username", iya::J::str(row.sub));
     payload.set("sid", iya::J::str(row.sid));

@@ -89,7 +89,8 @@ struct AuthorizeOptions {
 struct Login {
   std::string subject;
   std::string issuer;
-  // The email claim, only when email_verified is true; empty otherwise.
+  // The email claim, only when email_verified is the boolean true; empty
+  // otherwise.
   std::string email;
   std::string name;
   std::string preferred_username;

@@ -133,7 +133,7 @@ bool EmailVerified(const std::string &claims_json) {
     J claims = Parse(claims_json);
     if (claims.type != JType::Object) return false;
     const J *v = claims.find("email_verified");
-    return v && ((v->type == JType::Bool && v->b) || (v->type == JType::String && v->s == "true"));
+    return v && v->type == JType::Bool && v->b;
   } catch (const std::exception &) {
     return false;
   }

@@ -907,7 +907,7 @@ std::string ClaimString(const J &claims, const char *name) {
 // names an address must not reach a session through it.
 std::string VerifiedEmail(const J &claims) {
   const J *v = claims.find("email_verified");
-  bool verified = v && ((v->type == JType::Bool && v->b) || (v->type == JType::String && v->s == "true"));
+  bool verified = v && v->type == JType::Bool && v->b;
   return verified ? ClaimString(claims, "email") : std::string();
 }
 

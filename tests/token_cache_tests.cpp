@@ -1343,6 +1343,8 @@ int UnverifiedEmailIsNotTaken() {
   if (verified.email != "user-ve@example.com") return Fail("a verified email was not taken");
   iya::Login unverified = SignIn(*rp, "unverified-ve", "V-2");
   if (!unverified.email.empty()) return Fail("an unverified email was taken");
+  iya::Login as_string = SignIn(*rp, "strverified-ve", "V-3");
+  if (!as_string.email.empty()) return Fail("email_verified as the string \"true\" was taken");
   return 0;
 }
 
