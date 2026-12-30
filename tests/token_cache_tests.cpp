@@ -1148,6 +1148,102 @@ int OldIatIsPastWindow() {
   return 0;
 }
 
+// A key service that answers ById a set number of times, then fails
+// (allowed < 0: always answers).
+class CountedKeys : public iya::CacheKeyProvider {
+ public:
+  std::atomic<int> allowed{-1};
+  void Current(std::string &kid, std::string &key) override {
+    kid = "k1";
+    key = Key('1');
+  }
+  bool ById(const std::string &kid, std::string &key) override {
+    int left = allowed.load();
+    if (left == 0) throw std::runtime_error("key service unavailable");
+    if (left > 0) allowed--;
+    if (kid != "k1") return false;
+    key = Key('1');
+    return true;
+  }
+  std::string IndexKey() override { return Key('x'); }
+};
+
+// A retried removal past the bound, while the key service cannot read the
+// sessions: nothing is removed whose sign-in time is unknown at that moment,
+// so a sign-in made after the event survives; once the service answers, the
+// retry removes the earlier sign-in only.
+int RetryWithKeysDownKeepsLaterSignIn() {
+  Provider provider;
+  iya_test_tx *tx = iya_test_tx_start();
+  auto keys = std::make_shared<CountedKeys>();
+  auto signer = iya::RelyingParty::Create(provider.Config());
+  auto watcher = iya::RelyingParty::Create(provider.Config());
+  auto backing = std::make_shared<Backing>();
+  signer->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  watcher->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  signer->SetCacheKeyProvider(keys);
+  watcher->SetCacheKeyProvider(keys);
+  signer->IndexSessionsForSignals(true);
+  iya::SessionTokens tokens;
+  tokens.access_token = "at";
+  tokens.token_type = "Bearer";
+  tokens.subject = "user-kd";
+  tokens.has_expires = true;
+  tokens.expires_at = 4102444800;
+  signer->PutSession("K-before", tokens);
+  iya::SignalsReceiver::Options opts;
+  opts.headers = [] { return std::map<std::string, std::string>{{"Authorization", "Bearer app-token"}}; };
+  opts.poll_interval_ms = 60000;
+  opts.relying_party = watcher.get();
+  opts.removal_retry_sec = 0;
+  opts.retry_clock_tolerance_sec = 0;
+  auto rx = iya::SignalsReceiver::New(
+      iya_test_tx_url(tx), [](const std::vector<std::string> &, const iya::SignalEvent &) {}, opts);
+  rx->Start();
+  for (int i = 0; i < 300 && iya_test_tx_polls(tx) < 1; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  std::string subject = "{\"format\":\"iss_sub\",\"iss\":\"" + std::string(iya_test_tx_url(tx)) + "\",\"sub\":\"user-kd\"}";
+  // The SET's iat (whole seconds) is after K-before's sign-in and before
+  // K-after's; the tolerance is 0.
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  iya_oidc_string_free(iya_test_tx_deliver(tx, iya::EventURI("accountDisabled"), subject.c_str(), nullptr, 0));
+  keys->allowed = 0;
+  rx->PollOnce();  // fails, refused, on the local list
+  keys->allowed = -1;
+  signer->PutSession("K-after", tokens);
+  if (!Has(backing, signer->SessionStoreKey("K-before"))) return Fail("K-before went with the keys down");
+  keys->allowed = 1;  // the index entry reads; the sessions do not
+  rx->PollOnce();
+  keys->allowed = -1;
+  if (!Has(backing, signer->SessionStoreKey("K-after"))) return Fail("a sign-in after the event went on a retry");
+  if (!Has(backing, signer->SessionStoreKey("K-before"))) return Fail("an unreadable entry was removed on a retry");
+  rx->PollOnce();
+  if (Has(backing, signer->SessionStoreKey("K-before"))) return Fail("the retry did not remove K-before");
+  if (!Has(backing, signer->SessionStoreKey("K-after"))) return Fail("the retry removed K-after");
+  rx->Stop();
+  rx.reset();
+  iya_test_tx_free(tx);
+  return 0;
+}
+
+// A redelivery inside the window uses the same cut-off as a retry: a
+// sign-in made after the event (and its first failed delivery) survives it.
+int RedeliveryKeepsLaterSignIn() {
+  DownRig rig([](iya::SignalsReceiver::Options &o) { o.retry_clock_tolerance_sec = 0; });
+  rig.Session("R-before", "user-rd");
+  rig.failing->down = true;
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  std::string sent = rig.Deliver("user-rd");
+  rig.rx->PollOnce();
+  rig.failing->down = false;
+  rig.Session("R-after", "user-rd");
+  rig.rx->PollOnce();
+  rig.rx->PollOnce();
+  if (!std::string(iya_test_tx_err(rig.tx, sent.c_str())).empty()) return Fail("a SET in its window was refused");
+  if (Has(rig.backing, rig.signer->SessionStoreKey("R-before"))) return Fail("the redelivery did not remove R-before");
+  if (!Has(rig.backing, rig.signer->SessionStoreKey("R-after"))) return Fail("the redelivery removed a later sign-in");
+  return 0;
+}
+
 // Each poll retries at most 100 removals from the local list, starting
 // with the ones not tried yet.
 int RetryBudgetPerPoll() {
@@ -1496,6 +1592,8 @@ int main(int argc, char **argv) {
       {"tc_EvictedFailureIsPastWindow", EvictedFailureIsPastWindow},
       {"tc_RetryBudgetPerPoll", RetryBudgetPerPoll},
       {"tc_OldIatIsPastWindow", OldIatIsPastWindow},
+      {"tc_RetryWithKeysDownKeepsLaterSignIn", RetryWithKeysDownKeepsLaterSignIn},
+      {"tc_RedeliveryKeepsLaterSignIn", RedeliveryKeepsLaterSignIn},
       {"tc_SignOutWithKeysDown", SignOutWithKeysDown},
       {"tc_Lifetimes", Lifetimes},
       {"tc_SignalsRemoveExactly", SignalsRemoveExactly},

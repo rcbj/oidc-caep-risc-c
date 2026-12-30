@@ -349,6 +349,9 @@ std::string SessionCache::SlotForRemoval(const std::string &session_id) const {
   } catch (const std::exception &) {
     std::lock_guard<std::mutex> lock(last_index_mu_);
     if (!v.keys || last_index_of_ != v.keys.get() || last_index_.empty()) throw;
+    std::fprintf(stderr,
+                 "oidc: warning: the cache key provider did not give the index key; a sign-out used the last one it "
+                 "gave\n");
     return "s." + tokencache::SlotKey(tokencache::KeyRef(last_index_), kSessionNs, session_id);
   }
 }

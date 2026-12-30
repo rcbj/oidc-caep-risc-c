@@ -363,9 +363,14 @@ class RelyingParty {
   // (seconds since the epoch); a session whose sign-in time is not known
   // (stored by an earlier version) counts as covered and is removed. What the
   // receiver uses when it retries a removal some time after the event.
-  size_t RemoveSessionsOf(const std::string &kind, const std::string &value, double created_at_or_before);
+  // removed_so_far (when given) has the number removed added to it, also
+  // when the call then throws, so a partial removal is still counted. With a
+  // cut-off, an entry that cannot be read (its key unknown here, or the key
+  // service not answering) is left in place and the call throws at the end.
+  size_t RemoveSessionsOf(const std::string &kind, const std::string &value, double created_at_or_before,
+                          size_t *removed_so_far = nullptr);
   size_t RemoveSessionsForSignal(const std::string &event_type, const SubjectFields &subject,
-                                 double created_at_or_before);
+                                 double created_at_or_before, size_t *removed_so_far = nullptr);
 
   // A request to a resource server with an access token from this relying party:
   // Bearer, or DPoP with a proof (and one retry on a use_dpop_nonce challenge).

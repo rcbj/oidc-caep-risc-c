@@ -290,6 +290,8 @@ if(TARGET oidc_tests)
     tc_EvictedFailureIsPastWindow
     tc_RetryBudgetPerPoll
     tc_OldIatIsPastWindow
+    tc_RetryWithKeysDownKeepsLaterSignIn
+    tc_RedeliveryKeepsLaterSignIn
     tc_SignOutWithKeysDown
     tc_Lifetimes
     tc_SignalsRemoveExactly

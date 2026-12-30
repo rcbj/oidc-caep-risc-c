@@ -795,7 +795,12 @@ int iya_oidc_set_session_store_cas(iya_oidc_rp *rp, const iya_oidc_session_store
     iya::OidcError e("config", "a session store needs get, put, remove and compare_and_set");
     return FailOidc(err, e);
   }
-  wrap->rp->SetSessionStore(std::make_shared<CSessionStore>(*store, compare_and_set));
+  try {
+    wrap->rp->SetSessionStore(std::make_shared<CSessionStore>(*store, compare_and_set));
+  } catch (const std::exception &e) {
+    // Out of memory, say: no C++ exception crosses into C.
+    return FailOther(err, e);
+  }
   return IYA_OIDC_OK;
 }
 
@@ -809,8 +814,13 @@ int iya_oidc_set_cache_keys(iya_oidc_rp *rp, const iya_oidc_cache_keys *keys, iy
     iya::OidcError e("config", "a cache key provider needs current, by_id and index_key");
     return FailOidc(err, e);
   }
-  if (keys) wrap->rp->SetCacheKeyProvider(std::make_shared<CCacheKeys>(*keys));
-  else wrap->rp->SetCacheKeyProvider(nullptr);
+  try {
+    if (keys) wrap->rp->SetCacheKeyProvider(std::make_shared<CCacheKeys>(*keys));
+    else wrap->rp->SetCacheKeyProvider(nullptr);
+  } catch (const std::exception &e) {
+    // Out of memory, say: no C++ exception crosses into C.
+    return FailOther(err, e);
+  }
   return IYA_OIDC_OK;
 }
 
@@ -855,6 +865,8 @@ int iya_oidc_harden_process(unsigned flags, iya_oidc_error *err) {
     return IYA_OIDC_OK;
   } catch (const iya::OidcError &e) {
     return FailOidc(err, e);
+  } catch (const std::exception &e) {
+    return FailOther(err, e);
   }
 }
 

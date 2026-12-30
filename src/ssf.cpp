@@ -809,6 +809,15 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
     return now - it->second < removal_retry_sec;
   }
 
+  // When jti's first failed delivery arrived, if it is remembered.
+  bool FirstFailure(const std::string &jti, double &at) {
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = first_failure.find(jti);
+    if (it == first_failure.end()) return false;
+    at = it->second;
+    return true;
+  }
+
   void ForgetFailure(const std::string &jti) {
     std::lock_guard<std::mutex> lock(mu);
     if (evicted_failures.erase(jti))
@@ -854,7 +863,7 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
       auto &one = batch[tried];
       try {
         relying_party->RemoveSessionsForSignal(one.event, one.subject, one.created_at_or_before);
-      } catch (const std::exception &) {
+      } catch (...) {
         // Logged once, when it was put on the list; it stays there.
         failed.push_back(std::move(one));
       }
@@ -945,13 +954,25 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
       if (relying_party && remove_cached) {
         // Through the store and its indexes, so every process sharing the
         // store loses the entries, tracked here or not.
+        double iat = 0;
+        bool has_iat = AsFloat(payload.find("iat"), iat) && iat > 0;
+        // The cut-off every removal of this SET uses, first delivery,
+        // redelivery or local retry alike: sessions signed in at or before
+        // the earlier of its iat and its first failed arrival (or this
+        // arrival), plus the tolerance.
+        double since = has_iat ? iat : arrived;
+        double failed_at = 0;
+        if (FirstFailure(jti, failed_at) && failed_at < since) since = failed_at;
+        if (arrived < since) since = arrived;
+        const double cut = since + retry_clock_tolerance_sec;
+        size_t removed_now = 0;
         try {
-          event.cached_sessions_removed = relying_party->RemoveSessionsForSignal(ev.first, subject);
+          relying_party->RemoveSessionsForSignal(ev.first, subject, cut, &removed_now);
+          event.cached_sessions_removed = removed_now;
         } catch (const std::exception &e) {
+          event.cached_sessions_removed = removed_now;
           event.cached_sessions_error = e.what();
           double first_at = arrived;
-          double iat = 0;
-          bool has_iat = AsFloat(payload.find("iat"), iat) && iat > 0;
           // Past the bound by its own iat too, however it was remembered (a
           // jti pushed out of every count gets no fresh window this way).
           bool stale = has_iat && arrived - iat >= removal_retry_sec;
@@ -963,11 +984,7 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
             // keep trying here, so the transmitter is not asked forever.
             refuse = true;
             event.cached_sessions_retried_locally = true;
-            double issued = has_iat ? iat : arrived;
-            // The earlier of the SET's iat and when its first failed delivery
-            // arrived: a later redelivery must not widen what it ends.
-            if (first_at < issued) issued = first_at;
-            KeepLocally(ev.first, subject, issued + retry_clock_tolerance_sec);
+            KeepLocally(ev.first, subject, cut);
             Note(std::string("oidc: error: the session token cache entries a Shared Signals event ends could not be "
                              "removed for ") +
                  std::to_string(removal_retry_sec) + " s; the SET is refused and the removal is retried on every "
@@ -987,6 +1004,8 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
         } catch (const std::exception &e) {
           // Logged; the SET is still acknowledged.
           Note(std::string("oidc: error: onEndSessions threw for ") + ev.first + " (SET " + jti + "): " + e.what());
+        } catch (...) {
+          Note(std::string("oidc: error: onEndSessions threw for ") + ev.first + " (SET " + jti + ")");
         }
       }
       std::vector<std::function<void(const SignalEvent &)>> handlers_now;

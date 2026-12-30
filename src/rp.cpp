@@ -2059,6 +2059,7 @@ Access RelyingParty::SessionAccessToken(const std::string &session_id) {
     if (slot->removals != removals) throw OidcError("validation", kSignedOut);
     SessionTokens next = TokensOf(renewed);
     next.created_at = tokens.created_at;
+    next.first_seen_at = tokens.first_seen_at;
     next.last_used_at = NowSec();
     next.generation = tokens.generation;
     bool written = false;
@@ -2124,15 +2125,16 @@ std::string RelyingParty::SessionStoreKey(const std::string &session_id) const {
 void RelyingParty::IndexSessionsForSignals(bool on) { impl_->cache.SetIndex(on); }
 
 size_t RelyingParty::RemoveSessionsOf(const std::string &kind, const std::string &value) {
-  return RemoveSessionsOf(kind, value, 0);
+  return RemoveSessionsOf(kind, value, 0, nullptr);
 }
 
 size_t RelyingParty::RemoveSessionsOf(const std::string &kind, const std::string &value_in,
-                                      double created_at_or_before) {
+                                      double created_at_or_before, size_t *removed_so_far) {
   if (kind != "sub" && kind != "sid" && kind != "email")
     throw OidcError("config", "RemoveSessionsOf takes sub, sid or email");
   std::string value = kind == "email" ? ToLower(value_in) : value_in;
   if (value.empty()) return 0;
+  const double cut = created_at_or_before;
   std::string index_slot;
   SessionTokens index_stored;
   std::vector<std::string> slots = impl_->cache.Indexed(kind, value, index_slot, index_stored);
@@ -2142,44 +2144,73 @@ size_t RelyingParty::RemoveSessionsOf(const std::string &kind, const std::string
   for (const auto &slot_key : slots) {
     KeyedSlots<SessionSlot>::Hold slot(impl_->session_slots, slot_key);
     std::lock_guard<std::mutex> lock(slot->state);
-    SessionTokens entry;
-    SessionTokens stored;
-    bool loaded = false;
-    bool threw = false;
-    bool kept = false;
-    // The entry goes whatever reading it does: a key provider that cannot
-    // answer must not keep a revoked session.
-    try {
-      loaded = impl_->cache.Load(slot_key, entry, stored, false, &kept);
-    } catch (const std::exception &) {
-      threw = true;
+    // Read, decide, and remove the version read (compare-and-set); when
+    // another write got there first, read once more and decide again.
+    bool done = false;
+    for (int attempt = 0; attempt < 2 && !done; attempt++) {
+      SessionTokens entry;
+      SessionTokens stored;
+      bool loaded = false;
+      bool threw = false;
+      bool kept = false;
+      try {
+        loaded = impl_->cache.Load(slot_key, entry, stored, false, &kept);
+      } catch (const std::exception &) {
+        threw = true;
+      }
+      // Under a key this process does not have, or (with a cut-off) when the
+      // key service cannot answer: whether it is covered is unknown, so it
+      // is left in place (and in the index) for a process that can read it,
+      // or for a redelivery; the pass goes on, and fails once at the end.
+      if (kept || (threw && cut > 0)) {
+        unreadable = true;
+        done = true;
+        break;
+      }
+      if (threw) {
+        // No cut-off: the entry goes whatever reading it does, so a key
+        // provider that cannot answer does not keep a revoked session.
+        slot->removals++;
+        removed++;
+        impl_->cache.Remove(slot_key);
+        gone.push_back(slot_key);
+        done = true;
+        break;
+      }
+      if (!loaded) {
+        // Not there (or already removed as expired or tampered).
+        gone.push_back(slot_key);
+        done = true;
+        break;
+      }
+      // Signed in after the cut-off: a later sign-in the event cannot be
+      // about. An unknown sign-in time (0) is covered.
+      if (cut > 0 && entry.created_at > cut) {
+        done = true;
+        break;
+      }
+      if (impl_->cache.RemoveIf(slot_key, stored)) {
+        slot->removals++;
+        removed++;
+        gone.push_back(slot_key);
+        done = true;
+      }
     }
-    // Under a key this process does not have: left in place (and in the
-    // index) for a process that has it, or for a redelivery; the pass goes
-    // on, and fails once at the end.
-    if (kept) {
-      unreadable = true;
-      continue;
-    }
-    // Signed in after the cut-off: a later sign-in the event cannot be about.
-    // An unknown sign-in time (0) is covered.
-    if (created_at_or_before > 0 && loaded && entry.created_at > created_at_or_before) continue;
-    slot->removals++;
-    if (loaded || threw) removed++;
-    impl_->cache.Remove(slot_key);
-    gone.push_back(slot_key);
+    // Lost the compare-and-set twice: a failed removal, retried later.
+    if (!done) unreadable = true;
   }
   if (!gone.empty()) impl_->cache.Unindex(index_slot, gone);
-  if (unreadable) throw OidcError("config", "a session the event names could not be read");
+  if (removed_so_far) *removed_so_far += removed;
+  if (unreadable) throw OidcError("config", "a session the event names could not be read or removed");
   return removed;
 }
 
 size_t RelyingParty::RemoveSessionsForSignal(const std::string &event_type, const SubjectFields &subject) {
-  return RemoveSessionsForSignal(event_type, subject, 0);
+  return RemoveSessionsForSignal(event_type, subject, 0, nullptr);
 }
 
 size_t RelyingParty::RemoveSessionsForSignal(const std::string &event_type, const SubjectFields &subject,
-                                             double created_at_or_before) {
+                                             double created_at_or_before, size_t *removed_so_far) {
   const double cut = created_at_or_before;
   static const char *const kWholeSubject[] = {"credentialChange", "tokenClaimsChange", "sessionsRevoked",
                                               "accountDisabled", "accountPurged", "credentialCompromise",
@@ -2189,27 +2220,30 @@ size_t RelyingParty::RemoveSessionsForSignal(const std::string &event_type, cons
     if (event_type == EventURI(name)) whole = true;
   bool session = event_type == EventURI("sessionRevoked");
   if (!whole && !session) return 0;
-  if (session && !subject.idp_session.empty()) return RemoveSessionsOf("sid", subject.idp_session, cut);
+  if (session && !subject.idp_session.empty())
+    return RemoveSessionsOf("sid", subject.idp_session, cut, removed_so_far);
   // Every part is tried, whatever an earlier one did; the first failure is
   // thrown once at the end, so what could be removed is removed now and a
   // redelivery finds only what is left.
+  // removed counts as each part goes, so a failure still reports what the
+  // parts before it (and the failing part itself) removed.
   size_t removed = 0;
   std::exception_ptr failed;
-  auto part = [&](const std::function<size_t()> &fn) {
+  auto part = [&](const std::function<void()> &fn) {
     try {
-      removed += fn();
+      fn();
     } catch (...) {
       if (!failed) failed = std::current_exception();
     }
   };
-  if (!subject.person.empty()) part([&] { return RemoveSessionsOf("sub", subject.person, cut); });
-  if (!subject.email.empty()) part([&] { return RemoveSessionsOf("email", subject.email, cut); });
+  if (!subject.person.empty()) part([&] { RemoveSessionsOf("sub", subject.person, cut, &removed); });
+  if (!subject.email.empty()) part([&] { RemoveSessionsOf("email", subject.email, cut, &removed); });
   if (subject.person.empty() && subject.email.empty() && !subject.idp_session.empty()) {
     // An account-wide event that names only a session: every session of the
     // people that session belongs to. A session there that cannot be read
     // here has an unknown person, so the pass fails at the end.
     std::set<std::string> people;
-    part([&]() -> size_t {
+    part([&] {
       std::string index_slot;
       SessionTokens index_stored;
       bool unreadable = false;
@@ -2222,11 +2256,11 @@ size_t RelyingParty::RemoveSessionsForSignal(const std::string &event_type, cons
         if (kept) unreadable = true;
       }
       if (unreadable) throw OidcError("config", "a session the event names could not be read");
-      return 0;
     });
-    part([&] { return RemoveSessionsOf("sid", subject.idp_session, cut); });
-    for (const auto &person : people) part([&] { return RemoveSessionsOf("sub", person, cut); });
+    part([&] { RemoveSessionsOf("sid", subject.idp_session, cut, &removed); });
+    for (const auto &person : people) part([&] { RemoveSessionsOf("sub", person, cut, &removed); });
   }
+  if (removed_so_far) *removed_so_far += removed;
   if (failed) std::rethrow_exception(failed);
   return removed;
 }
