@@ -18,7 +18,10 @@
 #include <utility>
 
 #include "b64.hpp"
+#include "json_names.hpp"
 #include "crypto.hpp"
+#include "crypto_table.hpp"
+#include "jose_std.hpp"
 #include "jwe.hpp"
 #include "signer.hpp"
 #include "sigalg.hpp"
@@ -747,6 +750,8 @@ J DecodePart(const std::string &token, int index) {
   }
   if (parsed.type != JType::Object)
     throw OidcError("signature", "the ID token is not a compact JWS: not a JSON object");
+  if (json_names::has_duplicate(std::string(raw.begin(), raw.end())))
+    throw OidcError("signature", "the ID token is not a compact JWS: a member name appears twice");
   return parsed;
 }
 
@@ -766,7 +771,6 @@ bool SignatureOK(const std::string &token, const std::string &alg, const Checks 
     throw OidcError("signature", std::string("the ID token is not a compact JWS: ") + e.what());
   }
   std::string signing = parts[0] + "." + parts[1];
-  auto *bytes = reinterpret_cast<const uint8_t *>(signing.data());
   if (StartsWith(alg, "HS")) {
     // RFC 7518 section 3.2: the key is at least as long as the hash output.
     // A shorter client secret is refused before any MAC is computed.
@@ -775,7 +779,8 @@ bool SignatureOK(const std::string &token, const std::string &alg, const Checks 
       throw OidcError("signature", "the ID token was refused: the client secret is " +
                                        std::to_string(checks.client_secret.size()) + " octets; " + alg +
                                        " needs at least " + std::to_string(need) + " (RFC 7518 section 3.2)");
-    return VerifyHMAC(checks.client_secret, alg, bytes, signing.size(), sig.data(), sig.size());
+    if (!crypto::is_standard(crypto::Family::JwsMac, alg)) return false;
+    return jose_std::verify_mac(alg, checks.client_secret, signing, sig.data(), sig.size());
   }
   if (!sigalg::jws_supported(alg)) return false;
   J header = DecodePart(token, 0);
