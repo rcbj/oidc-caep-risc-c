@@ -89,6 +89,7 @@ struct AuthorizeOptions {
 struct Login {
   std::string subject;
   std::string issuer;
+  // The email claim, only when email_verified is true; empty otherwise.
   std::string email;
   std::string name;
   std::string preferred_username;
@@ -523,6 +524,8 @@ class SignalsReceiver {
   // One poll in flight: a caller that finds one running waits for it and takes
   // its result. Must not be called from inside a callback of this receiver.
   bool PollOnce();
+  // email: a verified address only (Login::email is one), or empty; an
+  // event that names an address ends the sessions tracked with it.
   void Track(const std::string &local_id, const std::string &person, const std::string &email,
              const std::string &idp_session);
   void Untrack(const std::string &local_id);

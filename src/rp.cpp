@@ -902,6 +902,15 @@ std::string ClaimString(const J &claims, const char *name) {
   return v->s;
 }
 
+// The email claim only when email_verified is true: an address the
+// provider has not verified names nobody, and a Shared Signals event that
+// names an address must not reach a session through it.
+std::string VerifiedEmail(const J &claims) {
+  const J *v = claims.find("email_verified");
+  bool verified = v && ((v->type == JType::Bool && v->b) || (v->type == JType::String && v->s == "true"));
+  return verified ? ClaimString(claims, "email") : std::string();
+}
+
 Login LoginFrom(const TokenResp &tokens, const J &claims) {
   Login login;
   login.subject = Sprint(claims.find("sub"));
@@ -910,7 +919,7 @@ Login LoginFrom(const TokenResp &tokens, const J &claims) {
   login.access_token = tokens.access;
   login.id_token = tokens.id_token;
   login.token_type = tokens.type;
-  login.email = ClaimString(claims, "email");
+  login.email = VerifiedEmail(claims);
   login.name = ClaimString(claims, "name");
   login.preferred_username = ClaimString(claims, "preferred_username");
   login.sid = ClaimString(claims, "sid");
@@ -2503,7 +2512,7 @@ PepDecision RelyingParty::DecideSession(const std::string &session_id, const Pep
   login.session_id = session_id;
   J claims = ClaimsOf(login);
   login.preferred_username = ClaimString(claims, "preferred_username");
-  login.email = ClaimString(claims, "email");
+  login.email = VerifiedEmail(claims);
   login.acr = ClaimString(claims, "acr");
   if (login.subject.empty()) login.subject = ClaimString(claims, "sub");
   return Decide(login, access, userinfo_json);

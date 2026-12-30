@@ -1003,6 +1003,8 @@ struct App {
         std::lock_guard<std::mutex> lock(mu);
         rx = receiver.get();
       }
+      // login.email is set only when the provider verified it, so an
+      // unverified address is never tracked.
       if (rx) rx->Track(sid, login.subject, login.email, login.sid);
       // A new sign-in in a browser that was already signed in replaces its
       // session: the old one is ended here, not left behind without a cookie.

@@ -133,6 +133,7 @@ char *iya_oidc_end_session_url(iya_oidc_rp *rp, const char *id_token, const char
 
 const char *iya_oidc_login_subject(const iya_oidc_login *login);
 const char *iya_oidc_login_issuer(const iya_oidc_login *login);
+/* The email claim, only when email_verified is true; "" otherwise. */
 const char *iya_oidc_login_email(const iya_oidc_login *login);
 const char *iya_oidc_login_preferred_username(const iya_oidc_login *login);
 const char *iya_oidc_login_sid(const iya_oidc_login *login);
@@ -294,6 +295,8 @@ int iya_oidc_receiver_start(iya_oidc_receiver *rx, iya_oidc_error *err);
    polls, and runs its callbacks on the calling thread before it returns. */
 void iya_oidc_receiver_stop(iya_oidc_receiver *rx);
 int iya_oidc_receiver_poll_once(iya_oidc_receiver *rx, int *more, iya_oidc_error *err);
+/* email: a verified address only (iya_oidc_login_email gives one), or NULL;
+   an event that names an address ends the sessions tracked with it. */
 int iya_oidc_receiver_track(iya_oidc_receiver *rx, const char *local_id, const char *person, const char *email,
                             const char *idp_session, iya_oidc_error *err);
 int iya_oidc_receiver_verify(iya_oidc_receiver *rx, const char *state, iya_oidc_error *err);

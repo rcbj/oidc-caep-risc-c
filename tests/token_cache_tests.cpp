@@ -1333,6 +1333,18 @@ int LocalRetryDeadlineDrops() {
   return 0;
 }
 
+// An email is matched only when verified: Login::email is empty for an
+// unverified address, so the demo and Track never see it.
+int UnverifiedEmailIsNotTaken() {
+  Provider provider;
+  auto rp = iya::RelyingParty::Create(provider.Config());
+  iya::Login verified = SignIn(*rp, "user-ve", "V-1");
+  if (verified.email != "user-ve@example.com") return Fail("a verified email was not taken");
+  iya::Login unverified = SignIn(*rp, "unverified-ve", "V-2");
+  if (!unverified.email.empty()) return Fail("an unverified email was taken");
+  return 0;
+}
+
 // A redelivery inside the window uses the same cut-off as a retry: a
 // sign-in made after the event (and its first failed delivery) survives it.
 int RedeliveryKeepsLaterSignIn() {
@@ -1704,6 +1716,7 @@ int main(int argc, char **argv) {
       {"tc_RedeliveryKeepsLaterSignIn", RedeliveryKeepsLaterSignIn},
       {"tc_RetryRemovesOnlyCapturedSignIns", RetryRemovesOnlyCapturedSignIns},
       {"tc_LocalRetryDeadlineDrops", LocalRetryDeadlineDrops},
+      {"tc_UnverifiedEmailIsNotTaken", UnverifiedEmailIsNotTaken},
       {"tc_SignOutWithKeysDown", SignOutWithKeysDown},
       {"tc_Lifetimes", Lifetimes},
       {"tc_SignalsRemoveExactly", SignalsRemoveExactly},
