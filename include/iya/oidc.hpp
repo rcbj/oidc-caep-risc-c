@@ -124,8 +124,9 @@ struct EndSessionOptions {
 };
 
 // The tokens of one completed sign-in, as the session token cache keeps them.
-// created_at and last_used_at (seconds since the epoch) are what the idle
-// timeout and the absolute lifetime are checked against (docs/token-cache.md).
+// created_at (the sign-in time, kept across refreshes) and last_used_at
+// (seconds since the epoch) are what the idle timeout and the absolute
+// lifetime are checked against (docs/token-cache.md).
 // generation is random per sign-in and kept across refreshes, so an entry
 // re-created after a sign-out never compares equal to the one it replaced.
 struct SessionTokens {
@@ -141,6 +142,10 @@ struct SessionTokens {
   double created_at = 0;
   double last_used_at = 0;
   std::string generation;
+  // For an entry stored by an earlier version, with no created_at: when this
+  // version first read it, which the absolute lifetime counts from. The
+  // sign-in time stays unknown (created_at 0); it is never made up.
+  double first_seen_at = 0;
 };
 bool operator==(const SessionTokens &a, const SessionTokens &b);
 bool operator!=(const SessionTokens &a, const SessionTokens &b);
@@ -354,6 +359,13 @@ class RelyingParty {
   // account-purged, credential-compromise and identifier-changed remove every
   // session of the subject. Any other event removes nothing.
   size_t RemoveSessionsForSignal(const std::string &event_type, const SubjectFields &subject);
+  // The same, ending only sessions signed in at or before created_at_or_before
+  // (seconds since the epoch); a session whose sign-in time is not known
+  // (stored by an earlier version) counts as covered and is removed. What the
+  // receiver uses when it retries a removal some time after the event.
+  size_t RemoveSessionsOf(const std::string &kind, const std::string &value, double created_at_or_before);
+  size_t RemoveSessionsForSignal(const std::string &event_type, const SubjectFields &subject,
+                                 double created_at_or_before);
 
   // A request to a resource server with an access token from this relying party:
   // Bearer, or DPoP with a proof (and one retry on a use_dpop_nonce challenge).
@@ -453,6 +465,11 @@ class SignalsReceiver {
     // (at most 10,000; the oldest dropped with a log) that every poll tries
     // again until it succeeds. Default 900 (15 minutes); 0 refuses at once.
     int removal_retry_sec = 900;
+    // A removal retried from that list ends only sessions signed in at or
+    // before the SET's iat (its arrival time when it has none) plus this
+    // much, so a person who signed in again after the event keeps that
+    // session. Default 60.
+    int retry_clock_tolerance_sec = 60;
   };
 
   ~SignalsReceiver();

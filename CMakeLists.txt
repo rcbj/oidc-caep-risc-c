@@ -264,6 +264,8 @@ if(TARGET oidc_tests)
     tc_InvalidGrantNewGeneration
     tc_RemovalRetriedLocally
     tc_SessionOnlyUnknownKidNotAcked
+    tc_RetryEndsOnlyEarlierSignIns
+    tc_OnEndThrowsAfterRemovals
     tc_Lifetimes
     tc_SignalsRemoveExactly
     tc_Redaction

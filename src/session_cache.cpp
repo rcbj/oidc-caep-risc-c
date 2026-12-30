@@ -143,7 +143,8 @@ bool operator==(const SessionTokens &a, const SessionTokens &b) {
   return a.access_token == b.access_token && a.token_type == b.token_type && a.refresh_token == b.refresh_token &&
          a.id_token == b.id_token && a.scope == b.scope && a.subject == b.subject && a.claims_json == b.claims_json &&
          a.has_expires == b.has_expires && (!a.has_expires || a.expires_at == b.expires_at) &&
-         a.created_at == b.created_at && a.last_used_at == b.last_used_at && a.generation == b.generation;
+         a.created_at == b.created_at && a.last_used_at == b.last_used_at && a.generation == b.generation &&
+         a.first_seen_at == b.first_seen_at;
 }
 
 bool operator!=(const SessionTokens &a, const SessionTokens &b) { return !(a == b); }
@@ -214,6 +215,7 @@ J SessionTokensToJSON(const SessionTokens &tokens) {
   if (tokens.has_expires) doc.set("expires_at", J::floating(tokens.expires_at));
   if (tokens.created_at > 0) doc.set("created_at", J::floating(tokens.created_at));
   if (tokens.last_used_at > 0) doc.set("last_used_at", J::floating(tokens.last_used_at));
+  if (tokens.first_seen_at > 0) doc.set("first_seen_at", J::floating(tokens.first_seen_at));
   if (!tokens.generation.empty()) doc.set("generation", J::str(tokens.generation));
   return doc;
 }
@@ -232,6 +234,7 @@ bool SessionTokensFromJSON(const J &doc, SessionTokens &out) {
   if (!out.has_expires) out.expires_at = 0;
   if (!AsFloat(doc.find("created_at"), out.created_at)) out.created_at = 0;
   if (!AsFloat(doc.find("last_used_at"), out.last_used_at)) out.last_used_at = 0;
+  if (!AsFloat(doc.find("first_seen_at"), out.first_seen_at)) out.first_seen_at = 0;
   out.generation = Sprint(doc.find("generation"));
   return true;
 }
@@ -432,17 +435,21 @@ bool SessionCache::Load(const std::string &slot, SessionTokens &entry, SessionTo
   }
   double now = NowSec();
   bool write = false;
-  if (entry.created_at <= 0) {
-    entry.created_at = now;
+  // An entry from an earlier version has no sign-in time. It stays unknown
+  // (a signal retried later treats it as covered); the absolute lifetime
+  // counts from when this version first read it.
+  if (entry.created_at <= 0 && entry.first_seen_at <= 0) {
+    entry.first_seen_at = now;
     write = true;
   }
-  if (entry.last_used_at <= 0) entry.last_used_at = entry.created_at;
+  double born = entry.created_at > 0 ? entry.created_at : entry.first_seen_at;
+  if (entry.last_used_at <= 0) entry.last_used_at = born;
   if (entry.generation.empty()) {
     entry.generation = tokencache::B64Url(tokencache::Random(16));
     write = true;
   }
   const Settings &s = v.settings;
-  if ((s.absolute_lifetime_sec > 0 && now - entry.created_at >= s.absolute_lifetime_sec) ||
+  if ((s.absolute_lifetime_sec > 0 && now - born >= s.absolute_lifetime_sec) ||
       (s.idle_timeout_sec > 0 && now - entry.last_used_at >= s.idle_timeout_sec)) {
     Cas(v, slot, &stored, nullptr);
     return false;

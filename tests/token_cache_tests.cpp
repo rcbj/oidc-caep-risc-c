@@ -915,6 +915,111 @@ int SessionOnlyUnknownKidNotAcked() {
   return 0;
 }
 
+// A removal retried from the local list ends only sessions signed in at or
+// before the SET's iat plus the tolerance (60 s): one signed in 30 s after
+// the event goes, one 120 s after stays, and one whose sign-in time is not
+// known (stored by an earlier version) goes. Reading that one never makes
+// up a sign-in time.
+int RetryEndsOnlyEarlierSignIns() {
+  Provider provider;
+  iya_test_tx *tx = iya_test_tx_start();
+  auto signer = iya::RelyingParty::Create(provider.Config());
+  auto watcher = iya::RelyingParty::Create(provider.Config());
+  auto backing = std::make_shared<Backing>();
+  signer->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  auto failing = std::make_shared<FailingStore>(backing, true);
+  watcher->SetSessionStore(failing);
+  signer->IndexSessionsForSignals(true);
+  iya::SessionTokens tokens;
+  tokens.access_token = "at";
+  tokens.token_type = "Bearer";
+  tokens.subject = "user-t";
+  tokens.has_expires = true;
+  tokens.expires_at = 4102444800;
+  for (const char *id : {"T-30", "T-120", "T-unknown"}) signer->PutSession(id, tokens);
+  double now = static_cast<double>(std::time(nullptr));
+  auto set_created = [&](const char *id, double at) {
+    std::lock_guard<std::mutex> lock(backing->mu);
+    auto &entry = backing->entries[signer->SessionStoreKey(id)];
+    entry.created_at = at;
+    entry.first_seen_at = 0;
+  };
+  set_created("T-30", now + 30);
+  set_created("T-120", now + 120);
+  set_created("T-unknown", 0);
+  signer->SessionAccessToken("T-unknown");
+  {
+    std::lock_guard<std::mutex> lock(backing->mu);
+    auto &entry = backing->entries[signer->SessionStoreKey("T-unknown")];
+    if (entry.created_at != 0) return Fail("a read made up a sign-in time");
+    if (entry.first_seen_at <= 0) return Fail("a read did not record when it first saw the entry");
+  }
+  iya::SignalsReceiver::Options opts;
+  opts.headers = [] { return std::map<std::string, std::string>{{"Authorization", "Bearer app-token"}}; };
+  opts.poll_interval_ms = 60000;
+  opts.relying_party = watcher.get();
+  opts.removal_retry_sec = 0;
+  auto rx = iya::SignalsReceiver::New(
+      iya_test_tx_url(tx), [](const std::vector<std::string> &, const iya::SignalEvent &) {}, opts);
+  rx->Start();
+  for (int i = 0; i < 300 && iya_test_tx_polls(tx) < 1; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  std::string subject = "{\"format\":\"iss_sub\",\"iss\":\"" + std::string(iya_test_tx_url(tx)) + "\",\"sub\":\"user-t\"}";
+  iya_oidc_string_free(iya_test_tx_deliver(tx, iya::EventURI("accountDisabled"), subject.c_str(), nullptr, 0));
+  failing->down = true;
+  rx->PollOnce();
+  failing->down = false;
+  rx->PollOnce();
+  if (Has(backing, signer->SessionStoreKey("T-30"))) return Fail("a sign-in 30 s after the event stayed");
+  if (!Has(backing, signer->SessionStoreKey("T-120"))) return Fail("a sign-in 120 s after the event went");
+  if (Has(backing, signer->SessionStoreKey("T-unknown"))) return Fail("a session of unknown sign-in time stayed");
+  if (signer->RemoveSessionsOf("sub", "user-t") != 1) return Fail("the kept session left the index");
+  rx->Stop();
+  rx.reset();
+  iya_test_tx_free(tx);
+  return 0;
+}
+
+// The receiver's own removals run before on_end: a callback that throws is
+// logged, the tracked rows are gone, and the SET is acknowledged.
+int OnEndThrowsAfterRemovals() {
+  iya_test_tx *tx = iya_test_tx_start();
+  iya::SignalsReceiver::Options opts;
+  opts.headers = [] { return std::map<std::string, std::string>{{"Authorization", "Bearer app-token"}}; };
+  opts.poll_interval_ms = 60000;
+  std::atomic<int> calls{0};
+  auto rx = iya::SignalsReceiver::New(
+      iya_test_tx_url(tx),
+      [&](const std::vector<std::string> &, const iya::SignalEvent &) {
+        calls++;
+        throw std::runtime_error("the application failed");
+      },
+      opts);
+  rx->Start();
+  for (int i = 0; i < 300 && iya_test_tx_polls(tx) < 1; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  rx->Track("T-1", "user-o", "", "");
+  std::string subject = "{\"format\":\"iss_sub\",\"iss\":\"" + std::string(iya_test_tx_url(tx)) + "\",\"sub\":\"user-o\"}";
+  char *jti = iya_test_tx_deliver(tx, iya::EventURI("accountDisabled"), subject.c_str(), nullptr, 0);
+  std::string sent = jti;
+  iya_oidc_string_free(jti);
+  int acks = iya_test_tx_ack_count(tx);
+  rx->PollOnce();
+  rx->PollOnce();
+  bool acked = false;
+  for (int i = acks; i < iya_test_tx_ack_count(tx); i++)
+    if (sent == iya_test_tx_ack_at(tx, i)) acked = true;
+  if (!acked) return Fail("the SET was not acknowledged after on_end threw");
+  if (calls != 1) return Fail("on_end ran " + std::to_string(calls.load()) + " times");
+  // The row is gone: the same event again ends nothing.
+  iya_oidc_string_free(iya_test_tx_deliver(tx, iya::EventURI("accountDisabled"), subject.c_str(), nullptr, 0));
+  rx->PollOnce();
+  rx->PollOnce();
+  if (calls != 1) return Fail("the tracked row stayed after on_end threw");
+  rx->Stop();
+  rx.reset();
+  iya_test_tx_free(tx);
+  return 0;
+}
+
 // idleTimeoutSec and absoluteLifetimeSec at the read; 0 turns one off; the
 // read writes lastUsedAt back.
 int Lifetimes() {
@@ -1214,6 +1319,8 @@ int main(int argc, char **argv) {
       {"tc_InvalidGrantNewGeneration", InvalidGrantNewGeneration},
       {"tc_RemovalRetriedLocally", RemovalRetriedLocally},
       {"tc_SessionOnlyUnknownKidNotAcked", SessionOnlyUnknownKidNotAcked},
+      {"tc_RetryEndsOnlyEarlierSignIns", RetryEndsOnlyEarlierSignIns},
+      {"tc_OnEndThrowsAfterRemovals", OnEndThrowsAfterRemovals},
       {"tc_Lifetimes", Lifetimes},
       {"tc_SignalsRemoveExactly", SignalsRemoveExactly},
       {"tc_Redaction", Redaction},

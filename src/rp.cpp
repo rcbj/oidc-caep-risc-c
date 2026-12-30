@@ -2106,7 +2106,12 @@ std::string RelyingParty::SessionStoreKey(const std::string &session_id) const {
 
 void RelyingParty::IndexSessionsForSignals(bool on) { impl_->cache.SetIndex(on); }
 
-size_t RelyingParty::RemoveSessionsOf(const std::string &kind, const std::string &value_in) {
+size_t RelyingParty::RemoveSessionsOf(const std::string &kind, const std::string &value) {
+  return RemoveSessionsOf(kind, value, 0);
+}
+
+size_t RelyingParty::RemoveSessionsOf(const std::string &kind, const std::string &value_in,
+                                      double created_at_or_before) {
   if (kind != "sub" && kind != "sid" && kind != "email")
     throw OidcError("config", "RemoveSessionsOf takes sub, sid or email");
   std::string value = kind == "email" ? ToLower(value_in) : value_in;
@@ -2115,26 +2120,40 @@ size_t RelyingParty::RemoveSessionsOf(const std::string &kind, const std::string
   SessionTokens index_stored;
   std::vector<std::string> slots = impl_->cache.Indexed(kind, value, index_slot, index_stored);
   size_t removed = 0;
+  std::vector<std::string> gone;
   for (const auto &slot_key : slots) {
     KeyedSlots<SessionSlot>::Hold slot(impl_->session_slots, slot_key);
     std::lock_guard<std::mutex> lock(slot->state);
-    slot->removals++;
     SessionTokens entry;
     SessionTokens stored;
+    bool loaded = false;
+    bool threw = false;
     // The entry goes whatever reading it does: a key provider that cannot
     // answer must not keep a revoked session.
     try {
-      if (impl_->cache.Load(slot_key, entry, stored, false)) removed++;
+      loaded = impl_->cache.Load(slot_key, entry, stored, false);
     } catch (const std::exception &) {
-      removed++;
+      threw = true;
     }
+    // Signed in after the cut-off: a later sign-in the event cannot be about.
+    // An unknown sign-in time (0) is covered.
+    if (created_at_or_before > 0 && loaded && entry.created_at > created_at_or_before) continue;
+    slot->removals++;
+    if (loaded || threw) removed++;
     impl_->cache.Remove(slot_key);
+    gone.push_back(slot_key);
   }
-  if (!slots.empty()) impl_->cache.Unindex(index_slot, slots);
+  if (!gone.empty()) impl_->cache.Unindex(index_slot, gone);
   return removed;
 }
 
 size_t RelyingParty::RemoveSessionsForSignal(const std::string &event_type, const SubjectFields &subject) {
+  return RemoveSessionsForSignal(event_type, subject, 0);
+}
+
+size_t RelyingParty::RemoveSessionsForSignal(const std::string &event_type, const SubjectFields &subject,
+                                             double created_at_or_before) {
+  const double cut = created_at_or_before;
   static const char *const kWholeSubject[] = {"credentialChange", "tokenClaimsChange", "sessionsRevoked",
                                               "accountDisabled", "accountPurged", "credentialCompromise",
                                               "identifierChanged"};
@@ -2143,10 +2162,10 @@ size_t RelyingParty::RemoveSessionsForSignal(const std::string &event_type, cons
     if (event_type == EventURI(name)) whole = true;
   bool session = event_type == EventURI("sessionRevoked");
   if (!whole && !session) return 0;
-  if (session && !subject.idp_session.empty()) return RemoveSessionsOf("sid", subject.idp_session);
+  if (session && !subject.idp_session.empty()) return RemoveSessionsOf("sid", subject.idp_session, cut);
   size_t removed = 0;
-  if (!subject.person.empty()) removed += RemoveSessionsOf("sub", subject.person);
-  if (!subject.email.empty()) removed += RemoveSessionsOf("email", subject.email);
+  if (!subject.person.empty()) removed += RemoveSessionsOf("sub", subject.person, cut);
+  if (!subject.email.empty()) removed += RemoveSessionsOf("email", subject.email, cut);
   if (subject.person.empty() && subject.email.empty() && !subject.idp_session.empty()) {
     // An account-wide event that names only a session: every session of the
     // people that session belongs to.
@@ -2163,8 +2182,8 @@ size_t RelyingParty::RemoveSessionsForSignal(const std::string &event_type, cons
       // failed removal (the SET is delivered again), never "nobody's".
       if (kept) throw OidcError("config", "a session the event names could not be read");
     }
-    removed += RemoveSessionsOf("sid", subject.idp_session);
-    for (const auto &person : people) removed += RemoveSessionsOf("sub", person);
+    removed += RemoveSessionsOf("sid", subject.idp_session, cut);
+    for (const auto &person : people) removed += RemoveSessionsOf("sub", person, cut);
   }
   return removed;
 }

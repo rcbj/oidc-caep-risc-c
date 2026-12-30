@@ -502,9 +502,13 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
   static constexpr size_t kLocalRetryMax = 10000;
   std::map<std::string, double> first_failure;
   std::deque<std::string> first_failure_order;
+  int retry_clock_tolerance_sec = 60;
   struct LocalRetry {
     std::string event;
     SubjectFields subject;
+    // Only sessions signed in at or before this (the SET's iat, or its
+    // arrival, plus the tolerance) are ended by a retry.
+    double created_at_or_before = 0;
   };
   std::deque<LocalRetry> local_retry;
   std::map<std::string, std::vector<std::function<void(const SignalEvent &)>>> handlers;
@@ -782,14 +786,14 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
                               first_failure_order.end());
   }
 
-  void KeepLocally(const std::string &event, const SubjectFields &subject) {
+  void KeepLocally(const std::string &event, const SubjectFields &subject, double created_at_or_before) {
     std::lock_guard<std::mutex> lock(mu);
     if (local_retry.size() >= kLocalRetryMax) {
       local_retry.pop_front();
       Note("oidc: error: the local list of session token cache removals to retry is full (10000); the oldest was "
            "dropped");
     }
-    local_retry.push_back(LocalRetry{event, subject});
+    local_retry.push_back(LocalRetry{event, subject, created_at_or_before});
   }
 
   // Tries every removal on the local list once; those that fail stay, in
@@ -804,7 +808,7 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
     std::deque<LocalRetry> failed;
     for (auto &one : now) {
       try {
-        relying_party->RemoveSessionsForSignal(one.event, one.subject);
+        relying_party->RemoveSessionsForSignal(one.event, one.subject, one.created_at_or_before);
       } catch (const std::exception &) {
         // Logged once, when it was put on the list; it stays there.
         failed.push_back(std::move(one));
@@ -818,6 +822,7 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
   }
 
   Outcome Handle(const std::string &jti, const std::string &token) {
+    const double arrived = NowSec();
     bool retry = false;
     bool refuse = false;
     auto keys_now = Jwks(false);
@@ -898,7 +903,9 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
             // keep trying here, so the transmitter is not asked forever.
             refuse = true;
             event.cached_sessions_retried_locally = true;
-            KeepLocally(ev.first, subject);
+            double issued = 0;
+            if (!AsFloat(payload.find("iat"), issued) || issued <= 0) issued = arrived;
+            KeepLocally(ev.first, subject, issued + retry_clock_tolerance_sec);
             Note(std::string("oidc: error: the session token cache entries a Shared Signals event ends could not be "
                              "removed for ") +
                  std::to_string(removal_retry_sec) + " s; the SET is refused and the removal is retried on every "
@@ -907,16 +914,17 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
         }
       }
       if (ends) {
+        // The library's own removals first, then the application's: a
+        // callback that throws cannot keep a row this receiver tracks.
+        for (const auto &local_id : sessions) {
+          auto gone = index.Take(local_id);
+          if (gone) Reconcile(*gone);
+        }
         try {
           if (on_end) on_end(event.sessions, event);
-        } catch (const std::exception &) {
-          event.ended = false;
-        }
-        if (event.ended) {
-          for (const auto &local_id : sessions) {
-            auto gone = index.Take(local_id);
-            if (gone) Reconcile(*gone);
-          }
+        } catch (const std::exception &e) {
+          // Logged; the SET is still acknowledged.
+          Note(std::string("oidc: error: onEndSessions threw for ") + ev.first + " (SET " + jti + "): " + e.what());
         }
       }
       std::vector<std::function<void(const SignalEvent &)>> handlers_now;
@@ -1256,6 +1264,8 @@ std::unique_ptr<SignalsReceiver> SignalsReceiver::New(
   impl->remove_cached = opts.remove_cached_sessions;
   if (opts.removal_retry_sec < 0) throw OidcError("config", "removal_retry_sec must not be negative");
   impl->removal_retry_sec = opts.removal_retry_sec;
+  if (opts.retry_clock_tolerance_sec < 0) throw OidcError("config", "retry_clock_tolerance_sec must not be negative");
+  impl->retry_clock_tolerance_sec = opts.retry_clock_tolerance_sec;
   if (opts.relying_party && opts.remove_cached_sessions) opts.relying_party->IndexSessionsForSignals(true);
   impl->add_subjects = opts.add_subjects;
   if (opts.relying_party) {
