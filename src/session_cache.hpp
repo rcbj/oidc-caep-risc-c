@@ -98,6 +98,7 @@ class SessionCache {
   mutable std::mutex last_index_mu_;
   mutable tokencache::SecretKey last_index_;
   mutable const CacheKeyProvider *last_index_of_ = nullptr;
+  mutable bool fallback_warned_ = false;
 };
 
 }  // namespace iya

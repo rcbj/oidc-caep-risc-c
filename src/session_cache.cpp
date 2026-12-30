@@ -339,6 +339,8 @@ std::string SessionCache::SlotFor(const View &v, const std::string &ns, const st
       last_index_ = tokencache::SecretKey(bytes);
       last_index_of_ = v.keys.get();
     }
+    // The provider answers again: the next outage is said again.
+    fallback_warned_ = false;
   }
   return tokencache::SlotKey(tokencache::KeyRef(bytes), ns, id);
 }
@@ -354,9 +356,13 @@ std::string SessionCache::SlotForRemoval(const std::string &session_id) const {
   } catch (const std::exception &) {
     std::lock_guard<std::mutex> lock(last_index_mu_);
     if (!v.keys || last_index_of_ != v.keys.get() || last_index_.empty()) throw;
-    std::fprintf(stderr,
-                 "oidc: warning: the cache key provider did not give the index key; a sign-out used the last one it "
-                 "gave\n");
+    // Once per outage, not once per sign-out.
+    if (!fallback_warned_) {
+      fallback_warned_ = true;
+      std::fprintf(stderr,
+                   "oidc: warning: the cache key provider did not give the index key; sign-outs use the last one it "
+                   "gave until it answers again\n");
+    }
     return "s." + tokencache::SlotKey(tokencache::KeyRef(last_index_), kSessionNs, session_id);
   }
 }
@@ -460,7 +466,12 @@ bool SessionCache::Load(const std::string &slot, SessionTokens &entry, SessionTo
     if (kept) *kept = true;
     return false;
   }
-  if (decoded == kBad || !SessionTokensFromJSON(plain, entry)) {
+  // The sign-in marker outside the envelope must be the sealed one: one
+  // that is set and differs was changed in the store.
+  bool marker_differs = false;
+  if (decoded == kOpened && stored.token_type == kSealedSessionType && !stored.generation.empty())
+    marker_differs = Sprint(plain.find("generation")) != stored.generation;
+  if (decoded == kBad || marker_differs || !SessionTokensFromJSON(plain, entry)) {
     // Tampered, malformed, or plaintext where a key is configured: no
     // session, and the entry goes.
     Cas(v, slot, &stored, nullptr);

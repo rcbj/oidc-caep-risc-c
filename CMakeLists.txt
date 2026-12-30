@@ -295,6 +295,7 @@ if(TARGET oidc_tests)
     tc_RetryRemovesOnlyCapturedSignIns
     tc_LocalRetryDeadlineDrops
     tc_LocalRetryDeadlineBoundary
+    tc_ChangedMarkerIsBad
     tc_UnverifiedEmailIsNotTaken
     tc_SignOutWithKeysDown
     tc_Lifetimes

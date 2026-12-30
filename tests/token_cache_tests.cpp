@@ -1372,6 +1372,42 @@ int LocalRetryDeadlineBoundary() {
   return 0;
 }
 
+// The sign-in marker outside the envelope is checked against the sealed
+// one: an entry whose marker was changed in the store is no session.
+int ChangedMarkerIsBad() {
+  Provider provider;
+  auto rp = iya::RelyingParty::Create(provider.Config());
+  auto backing = std::make_shared<Backing>();
+  rp->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  rp->SetCacheKeyProvider(std::make_shared<CountedKeys>());
+  iya::SessionTokens tokens;
+  tokens.access_token = "at";
+  tokens.token_type = "Bearer";
+  tokens.subject = "user-mk";
+  tokens.has_expires = true;
+  tokens.expires_at = 4102444800;
+  rp->PutSession("M-1", tokens);
+  std::string key = rp->SessionStoreKey("M-1");
+  {
+    std::lock_guard<std::mutex> lock(backing->mu);
+    auto &entry = backing->entries[key];
+    if (entry.generation.empty()) return Fail("a sealed entry carries no marker");
+  }
+  if (rp->SessionAccessToken("M-1").access_token != "at") return Fail("the entry did not read back");
+  {
+    std::lock_guard<std::mutex> lock(backing->mu);
+    backing->entries[key].generation = "changed";
+  }
+  try {
+    rp->SessionAccessToken("M-1");
+    return Fail("an entry with a changed marker was a session");
+  } catch (const iya::OidcError &) {
+    // No session: expected.
+  }
+  if (Has(backing, key)) return Fail("an entry with a changed marker was kept");
+  return 0;
+}
+
 // A redelivery inside the window uses the same cut-off as a retry: a
 // sign-in made after the event (and its first failed delivery) survives it.
 int RedeliveryKeepsLaterSignIn() {
@@ -1744,6 +1780,7 @@ int main(int argc, char **argv) {
       {"tc_RetryRemovesOnlyCapturedSignIns", RetryRemovesOnlyCapturedSignIns},
       {"tc_LocalRetryDeadlineDrops", LocalRetryDeadlineDrops},
       {"tc_LocalRetryDeadlineBoundary", LocalRetryDeadlineBoundary},
+      {"tc_ChangedMarkerIsBad", ChangedMarkerIsBad},
       {"tc_UnverifiedEmailIsNotTaken", UnverifiedEmailIsNotTaken},
       {"tc_SignOutWithKeysDown", SignOutWithKeysDown},
       {"tc_Lifetimes", Lifetimes},
