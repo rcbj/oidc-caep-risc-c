@@ -711,6 +711,12 @@ int IndexKinds() {
   tokens.subject = "user-v";
   tokens.claims_json = "{\"email\":\"verified@example.com\",\"email_verified\":true}";
   rp->PutSession("V-1", tokens);
+  tokens.subject = "user-s";
+  tokens.claims_json = "{\"email\":\"stringly@example.com\",\"email_verified\":\"true\"}";
+  rp->PutSession("S-1", tokens);
+  if (rp->RemoveSessionsOf("email", "stringly@example.com") != 0)
+    return Fail("an email verified only by the string \"true\" was indexed");
+  if (!Has(backing, rp->SessionStoreKey("S-1"))) return Fail("a string-verified email's session was removed");
   if (rp->RemoveSessionsOf("email", "unverified@example.com") != 0) return Fail("an unverified email was indexed");
   if (!Has(backing, rp->SessionStoreKey("U-1"))) return Fail("an unverified email's session was removed");
   if (rp->RemoveSessionsOf("email", "verified@example.com") != 1) return Fail("a verified email was not indexed");
@@ -1343,6 +1349,8 @@ int UnverifiedEmailIsNotTaken() {
   if (verified.email != "user-ve@example.com") return Fail("a verified email was not taken");
   iya::Login unverified = SignIn(*rp, "unverified-ve", "V-2");
   if (!unverified.email.empty()) return Fail("an unverified email was taken");
+  iya::Login as_string = SignIn(*rp, "strverified-ve", "V-3");
+  if (!as_string.email.empty()) return Fail("email_verified as the string \"true\" was taken");
   return 0;
 }
 

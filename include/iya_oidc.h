@@ -133,7 +133,7 @@ char *iya_oidc_end_session_url(iya_oidc_rp *rp, const char *id_token, const char
 
 const char *iya_oidc_login_subject(const iya_oidc_login *login);
 const char *iya_oidc_login_issuer(const iya_oidc_login *login);
-/* The email claim, only when email_verified is true; "" otherwise. */
+/* The email claim, only when email_verified is the boolean true; "" otherwise. */
 const char *iya_oidc_login_email(const iya_oidc_login *login);
 const char *iya_oidc_login_preferred_username(const iya_oidc_login *login);
 const char *iya_oidc_login_sid(const iya_oidc_login *login);
