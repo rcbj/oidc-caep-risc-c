@@ -1314,6 +1314,25 @@ int RetryRemovesOnlyCapturedSignIns() {
   return 0;
 }
 
+// A removal on the local list past its deadline is dropped: once the store
+// answers again, nothing more is removed.
+int LocalRetryDeadlineDrops() {
+  DownRig rig([](iya::SignalsReceiver::Options &o) {
+    o.removal_retry_sec = 0;
+    o.local_retry_deadline_sec = 1;
+  });
+  rig.Session("D-1", "user-dl");
+  rig.failing->down = true;
+  rig.Deliver("user-dl");
+  rig.rx->PollOnce();  // fails: refused, on the local list
+  std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+  rig.failing->down = false;
+  rig.rx->PollOnce();  // past the deadline: dropped
+  rig.rx->PollOnce();
+  if (!Has(rig.backing, rig.signer->SessionStoreKey("D-1"))) return Fail("a removal past its deadline still ran");
+  return 0;
+}
+
 // A redelivery inside the window uses the same cut-off as a retry: a
 // sign-in made after the event (and its first failed delivery) survives it.
 int RedeliveryKeepsLaterSignIn() {
@@ -1684,6 +1703,7 @@ int main(int argc, char **argv) {
       {"tc_RetryWithKeysDownKeepsLaterSignIn", RetryWithKeysDownKeepsLaterSignIn},
       {"tc_RedeliveryKeepsLaterSignIn", RedeliveryKeepsLaterSignIn},
       {"tc_RetryRemovesOnlyCapturedSignIns", RetryRemovesOnlyCapturedSignIns},
+      {"tc_LocalRetryDeadlineDrops", LocalRetryDeadlineDrops},
       {"tc_SignOutWithKeysDown", SignOutWithKeysDown},
       {"tc_Lifetimes", Lifetimes},
       {"tc_SignalsRemoveExactly", SignalsRemoveExactly},

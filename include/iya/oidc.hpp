@@ -501,6 +501,9 @@ class SignalsReceiver {
     // much, so a person who signed in again after the event keeps that
     // session. Default 60.
     int retry_clock_tolerance_sec = 60;
+    // How long a removal stays on that list: past it, the removal is dropped
+    // and one error line is written. 0: no deadline. Default 86400 (a day).
+    int local_retry_deadline_sec = 86400;
   };
 
   ~SignalsReceiver();

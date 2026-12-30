@@ -293,6 +293,7 @@ if(TARGET oidc_tests)
     tc_RetryWithKeysDownKeepsLaterSignIn
     tc_RedeliveryKeepsLaterSignIn
     tc_RetryRemovesOnlyCapturedSignIns
+    tc_LocalRetryDeadlineDrops
     tc_SignOutWithKeysDown
     tc_Lifetimes
     tc_SignalsRemoveExactly
