@@ -22,6 +22,8 @@ int TestOidcErrorIsExported(void);
 int TestDPoPProofsOnEveryRequest(void);
 int TestDPoPModes(void);
 int TestDPoPNonceAndTransmitterCalls(void);
+int TestMLDSA87RequestOver16KBIsSentWhole(void);
+int TestA431ToALargeRequestNamesTheStatus(void);
 int TestTokenTypeMustMatchTheProof(void);
 int TestAcrIsEnforced(void);
 int TestPARRequiredByTheProvider(void);
@@ -29,6 +31,7 @@ int TestIdTokenAlgorithms(void);
 int TestTypAndAtHashAreRequired(void);
 int TestCreateAppliesTheSameRules(void);
 int TestSessionTokenCache(void);
+int TestTokenCacheCApi(void);
 
 int main(int argc, char **argv) {
   struct {
@@ -52,6 +55,8 @@ int main(int argc, char **argv) {
       {"TestDPoPProofsOnEveryRequest", TestDPoPProofsOnEveryRequest},
       {"TestDPoPModes", TestDPoPModes},
       {"TestDPoPNonceAndTransmitterCalls", TestDPoPNonceAndTransmitterCalls},
+      {"TestMLDSA87RequestOver16KBIsSentWhole", TestMLDSA87RequestOver16KBIsSentWhole},
+      {"TestA431ToALargeRequestNamesTheStatus", TestA431ToALargeRequestNamesTheStatus},
       {"TestTokenTypeMustMatchTheProof", TestTokenTypeMustMatchTheProof},
       {"TestAcrIsEnforced", TestAcrIsEnforced},
       {"TestPARRequiredByTheProvider", TestPARRequiredByTheProvider},
@@ -59,6 +64,7 @@ int main(int argc, char **argv) {
       {"TestTypAndAtHashAreRequired", TestTypAndAtHashAreRequired},
       {"TestCreateAppliesTheSameRules", TestCreateAppliesTheSameRules},
       {"TestSessionTokenCache", TestSessionTokenCache},
+      {"TestTokenCacheCApi", TestTokenCacheCApi},
   };
   if (argc != 2) {
     fprintf(stderr, "usage: oidc_tests <TestName>\n");

@@ -12,17 +12,20 @@
 #include <cstring>
 #include <initializer_list>
 #include <mutex>
+#include <deque>
 #include <optional>
 #include <set>
 #include <thread>
 #include <utility>
 
 #include "b64.hpp"
+#include "json_names.hpp"
 #include "crypto.hpp"
 #include "sigalg.hpp"
 #include "http.hpp"
 #include "json.hpp"
 #include "util.hpp"
+#include "retry_deadline.hpp"
 
 namespace iya {
 namespace {
@@ -253,6 +256,9 @@ Verified VerifyToken(const std::string &token, const std::vector<J> &keys) {
   }
   if (header.type != JType::Object || payload.type != JType::Object)
     throw OidcError("signature", "the SET's header or payload is not a JSON object");
+  if (json_names::has_duplicate(std::string(header_raw.begin(), header_raw.end())) ||
+      json_names::has_duplicate(std::string(payload_raw.begin(), payload_raw.end())))
+    throw OidcError("signature", "the SET's header or payload names a member twice");
   std::string alg = Sprint(header.find("alg"));
   std::string kty = sigalg::jws_kty(alg);
   if (kty.empty()) {
@@ -469,6 +475,7 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
   int max_events = 50;
   SessionIndex index;
   RelyingParty *relying_party = nullptr;
+  bool remove_cached = true;
   bool add_subjects = true;
   // Subjects the transmitter accepted, by the stringified subject. The
   // application subject is not recorded: it is never removed.
@@ -492,6 +499,43 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
   std::thread loop_thread;
   std::vector<std::string> ack;
   std::vector<std::pair<std::string, ErrDoc>> errs;
+  // Removals that failed. first_failure: when each jti's first failed, while
+  // the transmitter is still redelivering it (bounded like the list below).
+  // local_retry: removals the receiver tries again itself on every poll,
+  // after the SET was refused.
+  int removal_retry_sec = 900;
+  // Both bounded by removal_retry_max (10,000). A jti that leaves
+  // first_failure to make room is remembered in evicted_failures (bounded
+  // the same way) and counts as past the bound, never as a fresh window.
+  size_t retry_max = 10000;
+  std::map<std::string, double> first_failure;
+  std::deque<std::string> first_failure_order;
+  std::set<std::string> evicted_failures;
+  std::deque<std::string> evicted_order;
+  // Each poll retries at most this many removals, or for this long.
+  static constexpr size_t kRetryBatch = 100;
+  static constexpr double kRetryBudgetSec = 2;
+  bool retry_budget_noted = false;
+  int retry_clock_tolerance_sec = 60;
+  int local_retry_deadline_sec = 0;
+  struct LocalRetry {
+    std::string event;
+    SubjectFields subject;
+    // Only sessions signed in at or before this (the SET's iat, or its
+    // arrival, plus the tolerance) are ended by a retry.
+    double created_at_or_before = 0;
+    // The entries left at the first failure, with their sign-in markers;
+    // only these go, while they carry the same marker. Unknown (an index
+    // could not be read then): the cut-off alone decides.
+    bool captured = false;
+    std::map<std::string, std::string> only;
+    // Past this (seconds since the epoch) the removal is dropped.
+    double deadline = 0;
+  };
+  std::deque<LocalRetry> local_retry;
+  // Per SET (jti) and event type, what its first failed removal left:
+  // bounded and evicted with first_failure.
+  std::map<std::string, std::map<std::string, std::map<std::string, std::string>>> captured_at_first_failure;
   std::map<std::string, std::vector<std::function<void(const SignalEvent &)>>> handlers;
   std::shared_ptr<Flight> inflight;
   // One Add or Remove Subject decision per subject at a time (Reconcile).
@@ -701,22 +745,203 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
     }
   }
 
+  // The tracked sessions an event names. Only CAEP session-revoked narrows to
+  // the IdP session in a complex subject; every other event is about the
+  // account, and names every session of its person (or email), including
+  // when the subject names only a session: then the people of that session.
   std::vector<std::string> SessionsFor(const std::string &event_type, const SubjectFields &subject) {
     if (event_type == EventByName("verification") || event_type == EventByName("streamUpdated")) return {};
-    if (!subject.idp_session.empty()) {
-      auto found = index.FindIf([&](const J &session) { return Sprint(session.find("idp_session")) == subject.idp_session; });
-      if (!found.empty() || event_type == EventByName("sessionRevoked")) return found;
-    }
+    auto idp_of = [](const J &session) { return Sprint(session.find("idp_session")); };
+    if (event_type == EventByName("sessionRevoked") && !subject.idp_session.empty())
+      return index.FindIf([&](const J &session) { return idp_of(session) == subject.idp_session; });
     if (!subject.person.empty())
       return index.FindIf([&](const J &session) { return Sprint(session.find("person")) == subject.person; });
     if (!subject.email.empty()) {
       std::string wanted = ToLower(subject.email);
       return index.FindIf([&](const J &session) { return Sprint(session.find("email")) == wanted; });
     }
+    if (!subject.idp_session.empty()) {
+      std::set<std::string> people;
+      std::set<std::string> mails;
+      index.FindIf([&](const J &session) {
+        if (idp_of(session) == subject.idp_session) {
+          people.insert(Sprint(session.find("person")));
+          mails.insert(Sprint(session.find("email")));
+        }
+        return false;
+      });
+      people.erase("");
+      mails.erase("");
+      return index.FindIf([&](const J &session) {
+        std::string person = Sprint(session.find("person"));
+        std::string email = Sprint(session.find("email"));
+        return idp_of(session) == subject.idp_session || (!person.empty() && people.count(person)) ||
+               (person.empty() && !email.empty() && mails.count(email));
+      });
+    }
     return {};
   }
 
-  void Handle(const std::string &jti, const std::string &token) {
+  // True when the SET is done with (acknowledge it); false when it has to be
+  // delivered again. Throws when it is refused.
+  // What became of one SET.
+  enum class Outcome { kAck, kRedeliver, kRefuse };
+
+  // A removal failed for jti: true while the transmitter may still redeliver
+  // it, false once removal_retry_sec has passed since the first failure.
+  bool StillRedelivering(const std::string &jti, double &first_at) {
+    std::lock_guard<std::mutex> lock(mu);
+    double now = NowSec();
+    auto it = first_failure.find(jti);
+    if (it == first_failure.end()) {
+      // Pushed out earlier to make room: its window has ended.
+      if (evicted_failures.count(jti)) {
+        first_at = now;
+        return false;
+      }
+      if (retry_max == 0) {
+        first_at = now;
+        return false;
+      }
+      while (first_failure_order.size() >= retry_max) {
+        std::string gone = first_failure_order.front();
+        first_failure_order.pop_front();
+        first_failure.erase(gone);
+        captured_at_first_failure.erase(gone);
+        if (evicted_order.size() >= retry_max) {
+          evicted_failures.erase(evicted_order.front());
+          evicted_order.pop_front();
+        }
+        evicted_failures.insert(gone);
+        evicted_order.push_back(gone);
+      }
+      it = first_failure.emplace(jti, now).first;
+      first_failure_order.push_back(jti);
+    }
+    first_at = it->second;
+    return now - it->second < removal_retry_sec;
+  }
+
+  // When jti's first failed delivery arrived, if it is remembered.
+  bool FirstFailure(const std::string &jti, double &at) {
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = first_failure.find(jti);
+    if (it == first_failure.end()) return false;
+    at = it->second;
+    return true;
+  }
+
+  void ForgetFailure(const std::string &jti) {
+    std::lock_guard<std::mutex> lock(mu);
+    if (evicted_failures.erase(jti))
+      evicted_order.erase(std::remove(evicted_order.begin(), evicted_order.end(), jti), evicted_order.end());
+    captured_at_first_failure.erase(jti);
+    if (first_failure.erase(jti) == 0) return;
+    first_failure_order.erase(std::remove(first_failure_order.begin(), first_failure_order.end(), jti),
+                              first_failure_order.end());
+  }
+
+  // What jti's removal left the first time its list could be read: the
+  // first failure, or, when no list could be read then, the first delivery
+  // since that read one. Recorded once; later calls return it.
+  bool CapturedAtFirstFailure(const std::string &jti, const std::string &event,
+                              const RelyingParty::SessionRemoval &pass, std::map<std::string, std::string> &out) {
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = captured_at_first_failure.find(jti);
+    if (it != captured_at_first_failure.end()) {
+      auto one = it->second.find(event);
+      if (one != it->second.end()) {
+        out = one->second;
+        return true;
+      }
+    }
+    // Nothing captured yet: this pass is the capture if it read the list
+    // (the first failure, or the first delivery since that could read it).
+    if (!pass.listed) return false;
+    out = pass.failed;
+    if (first_failure.count(jti)) captured_at_first_failure[jti][event] = pass.failed;
+    return true;
+  }
+
+  void KeepLocally(const std::string &event, const SubjectFields &subject, double created_at_or_before,
+                   bool captured, std::map<std::string, std::string> only, double first_failed_at) {
+    double lifetime = relying_party ? relying_party->SessionAbsoluteLifetimeSec() : 0;
+    std::lock_guard<std::mutex> lock(mu);
+    if (retry_max == 0) return;
+    while (local_retry.size() >= retry_max) {
+      local_retry.pop_front();
+      Note("oidc: error: the local list of session token cache removals to retry is full (" +
+           std::to_string(retry_max) + "); the oldest was dropped");
+    }
+    double deadline =
+        first_failed_at + iya::detail::LocalRetryDeadlineSec(local_retry_deadline_sec, removal_retry_sec, lifetime);
+    local_retry.push_back(LocalRetry{event, subject, created_at_or_before, captured, std::move(only), deadline});
+  }
+
+  // Tries removals from the front of the local list: at most kRetryBatch, or
+  // for kRetryBudgetSec, per poll. A removal that succeeds leaves the list;
+  // one tried and failed goes to the back, so the next poll starts with the
+  // ones not tried yet. Runs at the start of every poll, outside the lock.
+  void RetryLocally() {
+    if (!relying_party) return;
+    std::vector<LocalRetry> batch;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      while (!local_retry.empty() && batch.size() < kRetryBatch) {
+        batch.push_back(std::move(local_retry.front()));
+        local_retry.pop_front();
+      }
+    }
+    if (batch.empty()) return;
+    auto started = std::chrono::steady_clock::now();
+    std::vector<LocalRetry> failed;
+    size_t tried = 0;
+    for (; tried < batch.size(); tried++) {
+      if (tried > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count() >=
+                           kRetryBudgetSec)
+        break;
+      auto &one = batch[tried];
+      if (NowSec() >= one.deadline) {
+        // Dropped, and said once.
+        Note("oidc: error: a session token cache removal from a Shared Signals event was still failing at its "
+             "deadline; it is dropped");
+        continue;
+      }
+      RelyingParty::SessionRemoval pass;
+      pass.created_at_or_before = one.created_at_or_before;
+      if (one.captured) pass.only = &one.only;
+      try {
+        relying_party->RemoveSessionsForSignal(one.event, one.subject, pass);
+      } catch (...) {
+        // Logged once, when it was put on the list; it stays there. Nothing
+        // captured yet (no list could be read before): the first pass that
+        // reads the list is the capture, and later retries keep to it.
+        if (!one.captured && pass.listed) {
+          one.captured = true;
+          one.only = pass.failed;
+        }
+        failed.push_back(std::move(one));
+      }
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    // Not tried this time: back at the front, in order.
+    for (size_t k = batch.size(); k > tried; k--) local_retry.push_front(std::move(batch[k - 1]));
+    for (auto &one : failed) local_retry.push_back(std::move(one));
+    while (local_retry.size() > retry_max) local_retry.pop_front();
+    bool budget_ran_out = tried < batch.size() || (batch.size() == kRetryBatch && local_retry.size() > failed.size());
+    if (local_retry.empty()) {
+      retry_budget_noted = false;
+    } else if (budget_ran_out && !retry_budget_noted) {
+      retry_budget_noted = true;
+      Note("oidc: error: the local removals to retry are more than one poll tries (" + std::to_string(kRetryBatch) +
+           " or 2 s); the rest wait for the next polls");
+    }
+  }
+
+  Outcome Handle(const std::string &jti, const std::string &token) {
+    const double arrived = NowSec();
+    bool retry = false;
+    bool refuse = false;
     auto keys_now = Jwks(false);
     J header;
     J payload;
@@ -781,17 +1006,68 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
       if (!subject.person.empty()) event.subject["person"] = subject.person;
       if (!subject.email.empty()) event.subject["email"] = subject.email;
       if (!subject.idp_session.empty()) event.subject["idpSession"] = subject.idp_session;
+      if (relying_party && remove_cached) {
+        // Through the store and its indexes, so every process sharing the
+        // store loses the entries, tracked here or not.
+        double iat = 0;
+        bool has_iat = AsFloat(payload.find("iat"), iat) && iat > 0;
+        // The cut-off every removal of this SET uses, first delivery,
+        // redelivery or local retry alike: sessions signed in at or before
+        // the earlier of its iat and its first failed arrival (or this
+        // arrival), plus the tolerance.
+        double since = has_iat ? iat : arrived;
+        double failed_at = 0;
+        const bool failed_before = FirstFailure(jti, failed_at);
+        if (failed_before && failed_at < since) since = failed_at;
+        if (arrived < since) since = arrived;
+        const double cut = since + retry_clock_tolerance_sec;
+        RelyingParty::SessionRemoval pass;
+        pass.created_at_or_before = cut;
+        try {
+          relying_party->RemoveSessionsForSignal(ev.first, subject, pass);
+          event.cached_sessions_removed = pass.removed;
+        } catch (const std::exception &e) {
+          event.cached_sessions_removed = pass.removed;
+          event.cached_sessions_error = e.what();
+          double first_at = arrived;
+          // Past the bound by its own iat too, however it was remembered (a
+          // jti pushed out of every count gets no fresh window this way).
+          bool stale = has_iat && arrived - iat >= removal_retry_sec;
+          if (!StillRedelivering(jti, first_at)) stale = true;
+          // Within the bound an entry that cannot be read is never removed;
+          // what this first failure leaves is what a retry past the bound
+          // may remove.
+          std::map<std::string, std::string> only;
+          bool captured = CapturedAtFirstFailure(jti, ev.first, pass, only);
+          if (!stale) {
+            retry = true;
+          } else {
+            // Redelivered for removal_retry_sec already: refuse the SET and
+            // keep trying here, so the transmitter is not asked forever.
+            refuse = true;
+            event.cached_sessions_retried_locally = true;
+            KeepLocally(ev.first, subject, cut, captured, std::move(only), first_at);
+            Note(std::string("oidc: error: the session token cache entries a Shared Signals event ends could not be "
+                             "removed for ") +
+                 std::to_string(removal_retry_sec) + " s; the SET is refused and the removal is retried on every "
+                 "poll: " + e.what());
+          }
+        }
+      }
       if (ends) {
+        // The library's own removals first, then the application's: a
+        // callback that throws cannot keep a row this receiver tracks.
+        for (const auto &local_id : sessions) {
+          auto gone = index.Take(local_id);
+          if (gone) Reconcile(*gone);
+        }
         try {
           if (on_end) on_end(event.sessions, event);
-        } catch (const std::exception &) {
-          event.ended = false;
-        }
-        if (event.ended) {
-          for (const auto &local_id : sessions) {
-            auto gone = index.Take(local_id);
-            if (gone) Reconcile(*gone);
-          }
+        } catch (const std::exception &e) {
+          // Logged; the SET is still acknowledged.
+          Note(std::string("oidc: error: onEndSessions threw for ") + ev.first + " (SET " + jti + "): " + e.what());
+        } catch (...) {
+          Note(std::string("oidc: error: onEndSessions threw for ") + ev.first + " (SET " + jti + ")");
         }
       }
       std::vector<std::function<void(const SignalEvent &)>> handlers_now;
@@ -811,9 +1087,17 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
         }
       }
     }
+    if (refuse) {
+      ForgetFailure(jti);
+      return Outcome::kRefuse;
+    }
+    if (retry) return Outcome::kRedeliver;
+    ForgetFailure(jti);
+    return Outcome::kAck;
   }
 
   bool PollNow() {
+    RetryLocally();
     std::vector<std::string> ack_now;
     std::vector<std::pair<std::string, ErrDoc>> errs_now;
     J stream_copy;
@@ -858,8 +1142,9 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
     if (sets && sets->type == JType::Object) {
       for (const auto &kv : sets->o) {
         std::string token = kv.second.type == JType::String ? kv.second.s : Sprint(&kv.second);
+        Outcome done = Outcome::kAck;
         try {
-          Handle(kv.first, token);
+          done = Handle(kv.first, token);
         } catch (const std::exception &e) {
           std::string description = e.what();
           std::string code = "invalid_request";
@@ -870,8 +1155,13 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
           errs.emplace_back(kv.first, ErrDoc{code, description});
           continue;
         }
+        // Neither acknowledged nor refused: the transmitter delivers it again.
+        if (done == Outcome::kRedeliver) continue;
         std::lock_guard<std::mutex> lock(mu);
-        ack.push_back(kv.first);
+        if (done == Outcome::kRefuse)
+          errs.emplace_back(kv.first, ErrDoc{"invalid_request", "the receiver could not apply the event yet"});
+        else
+          ack.push_back(kv.first);
       }
     }
     return IsExactTrue(answer.doc.type == JType::Object ? answer.doc.find("moreAvailable") : nullptr);
@@ -1114,6 +1404,16 @@ std::unique_ptr<SignalsReceiver> SignalsReceiver::New(
   impl->on_response = std::move(opts.on_response);
   impl->events_requested = opts.events_requested.empty() ? DefaultRequested() : opts.events_requested;
   impl->relying_party = opts.relying_party;
+  impl->remove_cached = opts.remove_cached_sessions;
+  if (opts.removal_retry_sec < 0) throw OidcError("config", "removal_retry_sec must not be negative");
+  impl->removal_retry_sec = opts.removal_retry_sec;
+  if (opts.removal_retry_max < 0) throw OidcError("config", "removal_retry_max must not be negative");
+  impl->retry_max = static_cast<size_t>(opts.removal_retry_max);
+  if (opts.retry_clock_tolerance_sec < 0) throw OidcError("config", "retry_clock_tolerance_sec must not be negative");
+  impl->retry_clock_tolerance_sec = opts.retry_clock_tolerance_sec;
+  if (opts.local_retry_deadline_sec < 0) throw OidcError("config", "local_retry_deadline_sec must not be negative");
+  impl->local_retry_deadline_sec = opts.local_retry_deadline_sec;
+  if (opts.relying_party && opts.remove_cached_sessions) opts.relying_party->IndexSessionsForSignals(true);
   impl->add_subjects = opts.add_subjects;
   if (opts.relying_party) {
     impl->add_subjects = opts.add_subjects && opts.relying_party->add_subjects();

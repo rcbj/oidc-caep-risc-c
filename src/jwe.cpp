@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: MIT
 
 #include "jwe.hpp"
+#include "json_names.hpp"
+
+#include "crypto_table.hpp"
+#include "jose_std.hpp"
 
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
@@ -477,6 +481,10 @@ struct KeySet::Key {
   Bytes trad_pub;    // its encoding in the hybrid public key
   Bytes pub;         // AKP pub
   std::string public_json;
+  std::string private_json;  // RSA and EC: the private JWK, for the standard provider
+  ~Key() {
+    if (!private_json.empty()) OPENSSL_cleanse(&private_json[0], private_json.size());
+  }
 };
 
 namespace {
@@ -803,6 +811,22 @@ std::unique_ptr<KeySet::Key> load_key(const J& jwk) {
   if (k->kty == "AKP" && !full.find("pub")) full.set("pub", J::str(b64url(k->pub)));
   if (k->kty == "OKP" && !full.find("x")) full.set("x", J::str(b64url(raw_public(k->key.get()))));
   k->public_json = public_json_of(full);
+  if (k->kty == "RSA" || k->kty == "EC") {
+    // The members the key is, and nothing else (no alg, use or kid), for the
+    // standard provider; each was read as canonical base64url above.
+    std::string json = "{\"kty\":\"" + k->kty + "\"";
+    if (k->kty == "EC") json += ",\"crv\":\"" + k->crv + "\"";
+    for (const char* m : {"n", "e", "d", "p", "q", "dp", "dq", "qi", "x", "y"}) {
+      std::string v = text_of(jwk, m);
+      if (v.empty()) continue;
+      Bytes check;
+      if (!b64url_decode(v, check)) throw Error(name + ": " + m + " is not base64url");
+      cleanse(check);
+      json += ",\"" + std::string(m) + "\":\"" + v + "\"";
+    }
+    json += "}";
+    k->private_json = std::move(json);
+  }
   return k;
 }
 
@@ -814,6 +838,7 @@ KeySet& KeySet::operator=(KeySet&&) noexcept = default;
 KeySet::~KeySet() = default;
 
 KeySet KeySet::FromJwks(const std::vector<J>& private_jwks) {
+  jose_std::init();
   KeySet set;
   for (const J& jwk : private_jwks) set.keys_.push_back(load_key(jwk));
   return set;
@@ -863,6 +888,9 @@ bool is_post_quantum(const std::string& alg) {
 }
 
 Decrypted Decrypt(const std::string& compact, const KeySet& keys, const Options& options) {
+  // OpenSSL's caches are filled once, before the first decryption by either
+  // provider (src/jose_std.cpp).
+  jose_std::init();
   std::vector<std::string> parts;
   size_t start = 0;
   for (;;) {
@@ -881,6 +909,8 @@ Decrypted Decrypt(const std::string& compact, const KeySet& keys, const Options&
     throw Error("the JWE protected header is not JSON");
   }
   if (header.type != JType::Object) throw Error("the JWE protected header is not a JSON object");
+  if (json_names::has_duplicate(std::string(header_raw.begin(), header_raw.end())))
+    throw Error("the JWE protected header names a member twice");
   Decrypted out;
   out.alg = text_of(header, "alg");
   out.enc = text_of(header, "enc");
@@ -965,49 +995,29 @@ Decrypted Decrypt(const std::string& compact, const KeySet& keys, const Options&
           if (!encrypted_key.empty()) throw Fail{};
           cek = derived;
         }
-      } else if (out.alg.rfind("ECDH-ES", 0) == 0) {
-        const J* epk = header.find("epk");
-        if (!epk || epk->type != JType::Object || text_of(*epk, "kty") != "EC" || text_of(*epk, "crv") != k->crv)
+      } else {
+        // RSA-OAEP-256 and ECDH-ES(+A*KW): libjwt, the row's provider
+        // (src/crypto_table.cpp). The checks of the header above, the key
+        // choice and the epk shape below are this library's.
+        if (!crypto::is_standard(crypto::Family::JweKey, out.alg) || !crypto::is_standard(crypto::Family::JweContent, out.enc) ||
+            k->private_json.empty())
           throw Fail{};
-        Bytes x, y;
-        if (!b64url_decode(text_of(*epk, "x"), x) || !b64url_decode(text_of(*epk, "y"), y)) throw Fail{};
-        size_t field = k->crv == "P-256" ? 32 : k->crv == "P-384" ? 48 : 66;
-        if (x.size() != field || y.size() != field) throw Fail{};
-        Bytes point = {0x04};
-        append(point, x);
-        append(point, y);
-        Pkey peer = ec_public(k->crv.c_str(), point);
-        Bytes z = derive(k->key.get(), peer.get());
-        Bytes apu, apv;
-        if (!b64url_decode(text_of(header, "apu"), apu) || !b64url_decode(text_of(header, "apv"), apv)) throw Fail{};
-        size_t kw = ecdh_kw_len(out.alg);
-        Bytes derived = concat_kdf(z, kw ? out.alg : out.enc, apu, apv, kw ? kw : enc->cek);
-        cleanse(z);
-        if (kw) {
-          cek = aes_unwrap(derived, encrypted_key);
-          cleanse(derived);
-        } else {
-          if (!encrypted_key.empty()) throw Fail{};
-          cek = derived;
+        if (out.alg.rfind("ECDH-ES", 0) == 0) {
+          const J* epk = header.find("epk");
+          if (!epk || epk->type != JType::Object || text_of(*epk, "kty") != "EC" || text_of(*epk, "crv") != k->crv)
+            throw Fail{};
+          Bytes x, y;
+          if (!b64url_decode(text_of(*epk, "x"), x) || !b64url_decode(text_of(*epk, "y"), y)) throw Fail{};
+          size_t field = k->crv == "P-256" ? 32 : k->crv == "P-384" ? 48 : 66;
+          if (x.size() != field || y.size() != field) throw Fail{};
+          Bytes apu, apv;
+          if (!b64url_decode(text_of(header, "apu"), apu) || !b64url_decode(text_of(header, "apv"), apv)) throw Fail{};
+          if (!ecdh_kw_len(out.alg) && !encrypted_key.empty()) throw Fail{};
         }
-      } else {  // RSA-OAEP-256
-        Ctx ctx(EVP_PKEY_CTX_new_from_pkey(nullptr, k->key.get(), nullptr));
-        size_t len = 0;
-        if (!ctx || EVP_PKEY_decrypt_init(ctx.get()) != 1 ||
-            EVP_PKEY_CTX_set_rsa_padding(ctx.get(), RSA_PKCS1_OAEP_PADDING) != 1 ||
-            EVP_PKEY_CTX_set_rsa_oaep_md(ctx.get(), EVP_sha256()) != 1 ||
-            EVP_PKEY_CTX_set_rsa_mgf1_md(ctx.get(), EVP_sha256()) != 1 ||
-            EVP_PKEY_decrypt(ctx.get(), nullptr, &len, encrypted_key.data(), encrypted_key.size()) != 1) {
-          throw Fail{};
-        }
-        cek.resize(len);
-        if (EVP_PKEY_decrypt(ctx.get(), cek.data(), &len, encrypted_key.data(), encrypted_key.size()) != 1) {
-          // Go on with a random CEK, so the failure looks like a bad tag.
-          cek.assign(enc->cek, 0);
-          RAND_bytes(cek.data(), static_cast<int>(cek.size()));
-        } else {
-          cek.resize(len);
-        }
+        std::string plain;
+        if (!jose_std::decrypt(compact, k->private_json, out.alg, out.enc, plain)) throw Fail{};
+        out.plaintext = std::move(plain);
+        return out;
       }
       Bytes plain = content_open(*enc, cek, iv, aad, ciphertext, tag);
       cleanse(cek);

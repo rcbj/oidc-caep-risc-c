@@ -1003,6 +1003,8 @@ struct App {
         std::lock_guard<std::mutex> lock(mu);
         rx = receiver.get();
       }
+      // login.email is set only when the provider verified it, so an
+      // unverified address is never tracked.
       if (rx) rx->Track(sid, login.subject, login.email, login.sid);
       // A new sign-in in a browser that was already signed in replaces its
       // session: the old one is ended here, not left behind without a cookie.
@@ -1242,7 +1244,7 @@ void FlowSeed(const std::string &sid, const iya::Login &login) {
   tokens.claims_json = login.claims_json;
   tokens.has_expires = true;
   tokens.expires_at = iya::NowSec() + 3600;
-  g_flow_store->Put(sid, tokens);
+  g_flow_app->rp->PutSession(sid, tokens);
   Session sess;
   sess.login = login;
   sess.expires = iya::NowSec() + 3600;

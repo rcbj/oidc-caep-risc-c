@@ -252,9 +252,11 @@ void TestEveryOfferedAlgorithmSignsAndVerifies() {
   std::vector<std::pair<std::string, std::string>> cases;
   for (const auto &alg : iya::SigningAlgorithms()) cases.push_back({alg, alg});
   cases.push_back({"EdDSA", "Ed448"});
-  const std::string input = "eyJhbGciOiJ0ZXN0In0.eyJzdWIiOiJ4In0";
   for (const auto &c : cases) {
     try {
+      // A JWS signing input: {"alg":"<alg>"} and {"sub":"x"}.
+      std::string header = "{\"alg\":\"" + c.first + "\"}";
+      const std::string input = iya::B64URLEncode(header) + ".eyJzdWIiOiJ4In0";
       iya::sigalg::Signer made = iya::sigalg::Signer::Generate(c.second);
       std::string kid;
       iya::sigalg::Signer signer = iya::LoadSigner(made.private_jwk_json("kid-1"), "the key", &kid);

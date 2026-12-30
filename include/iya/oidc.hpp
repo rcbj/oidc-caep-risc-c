@@ -4,7 +4,9 @@
 #ifndef IYA_OIDC_HPP
 #define IYA_OIDC_HPP
 
+#include <cstddef>
 #include <functional>
+#include <iosfwd>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -87,6 +89,8 @@ struct AuthorizeOptions {
 struct Login {
   std::string subject;
   std::string issuer;
+  // The email claim, only when email_verified is the boolean true; empty
+  // otherwise.
   std::string email;
   std::string name;
   std::string preferred_username;
@@ -122,6 +126,13 @@ struct EndSessionOptions {
 };
 
 // The tokens of one completed sign-in, as the session token cache keeps them.
+// created_at (the sign-in time, kept across refreshes) and last_used_at
+// (seconds since the epoch) are what the idle timeout and the absolute
+// lifetime are checked against (docs/token-cache.md).
+// generation is random per sign-in and kept across refreshes, so an entry
+// re-created after a sign-out never compares equal to the one it replaced.
+// An encrypted entry carries it outside the envelope too, as its sign-in
+// marker: random, and readable without the key.
 struct SessionTokens {
   std::string access_token;
   std::string token_type;
@@ -132,19 +143,48 @@ struct SessionTokens {
   std::string claims_json;
   double expires_at = 0;
   bool has_expires = false;
+  double created_at = 0;
+  double last_used_at = 0;
+  std::string generation;
+  // For an entry stored by an earlier version, with no created_at: when this
+  // version first read it, which the absolute lifetime counts from. The
+  // sign-in time stays unknown (created_at 0); it is never made up.
+  double first_seen_at = 0;
 };
+bool operator==(const SessionTokens &a, const SessionTokens &b);
+bool operator!=(const SessionTokens &a, const SessionTokens &b);
+
+// What a store receives in place of the tokens when the entry is encrypted:
+// token_type is this, and access_token holds the envelope
+// {"v":1,"kid":...,"nonce":...,"ct":...}; every other member is empty. A
+// store that keeps every member as it was given keeps an encrypted entry too.
+extern const char *const kSealedSessionType;
 
 // Where the session token cache lives. The default is MemorySessionStore; an
 // application that runs several processes supplies one over a shared store.
-// Every method may be called from several threads at once.
+// Every method may be called from several threads at once. The key a store is
+// given is never the session identifier itself but a hash of it
+// (RelyingParty::SessionStoreKey), and so is the key of every index entry.
 class SessionStore {
  public:
   virtual ~SessionStore();
   virtual bool Get(const std::string &session_id, SessionTokens &out) = 0;
   virtual void Put(const std::string &session_id, const SessionTokens &tokens) = 0;
   virtual void Remove(const std::string &session_id) = 0;
+  // Optional, atomic: when the entry under session_id equals *expected
+  // (nullptr: there is none), replace it with *next (nullptr: remove it).
+  // 1 when it did, 0 when the entry was something else. The default returns
+  // -1, "not supported", and the library then reads, compares and writes,
+  // which is not atomic between processes (docs/token-cache.md).
+  virtual int CompareAndSet(const std::string &session_id, const SessionTokens *expected, const SessionTokens *next);
 };
 
+namespace detail {
+struct StoreKeys;
+}
+
+// The default store. The relying party encrypts every entry it puts here
+// with a random key this store made when it was built, held only in memory.
 class MemorySessionStore : public SessionStore {
  public:
   MemorySessionStore();
@@ -152,11 +192,55 @@ class MemorySessionStore : public SessionStore {
   bool Get(const std::string &session_id, SessionTokens &out) override;
   void Put(const std::string &session_id, const SessionTokens &tokens) override;
   void Remove(const std::string &session_id) override;
+  int CompareAndSet(const std::string &session_id, const SessionTokens *expected, const SessionTokens *next) override;
 
  private:
+  friend struct detail::StoreKeys;
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+// Keys an application supplies for a shared or persistent session store
+// (off by default: without one, such a store keeps its entries as before,
+// unencrypted, and the library prints one warning). New entries are
+// encrypted under Current(); an entry is read under the key its kid names, so
+// entries written before a rotation stay readable until they expire.
+class CacheKeyProvider {
+ public:
+  virtual ~CacheKeyProvider();
+  // The key new entries are encrypted with: an id of 1 to 64 of
+  // A-Z a-z 0-9 . _ - and exactly 32 bytes.
+  virtual void Current(std::string &kid, std::string &key) = 0;
+  // The key an entry names; false when the id is unknown (the entry is then
+  // no session for now, and is kept, so a key still rolling out reads it
+  // later). An exception (the key service cannot answer) fails the call and
+  // keeps the entry too.
+  virtual bool ById(const std::string &kid, std::string &key) = 0;
+  // 32 bytes the store keys are HMAC-SHA-256 under. It must stay the same
+  // across a rotation, or every session signs in again.
+  virtual std::string IndexKey() = 0;
+};
+// A provider over fixed keys: keys[0] (id, 32 bytes) is current, the others
+// are still read. Throws OidcError("config") for a key that is not 32 bytes,
+// an id that is not allowed, or an index key that is not 32 bytes.
+std::shared_ptr<CacheKeyProvider> StaticCacheKeyProvider(
+    const std::vector<std::pair<std::string, std::string>> &keys, const std::string &index_key);
+
+// Opt-in process hardening; the library never calls it. kHardenNoDumps is
+// prctl(PR_SET_DUMPABLE, 0) (no core dump and no ptrace by the same user),
+// kHardenNoCoreFiles is setrlimit(RLIMIT_CORE, 0), and kHardenLockKeys holds
+// every cache key made afterwards in OpenSSL's secure heap (Linux: also
+// MADV_DONTDUMP); kHardenNoDumps is Linux only. Throws
+// OidcError("config") naming the step that failed; the others still apply.
+// Call it before starting any thread: setting up the secure heap is not safe
+// while other threads use OpenSSL.
+enum HardenFlags : unsigned {
+  kHardenNoDumps = 1,
+  kHardenNoCoreFiles = 2,
+  kHardenLockKeys = 4,
+  kHardenAll = 7,
+};
+void HardenProcess(unsigned flags = kHardenAll);
 
 // The answer to a resource request made with an access token.
 struct ResourceResponse {
@@ -250,7 +334,68 @@ class RelyingParty {
   // the session back. Store methods must not call back into this object.
   Access SessionAccessToken(const std::string &session_id);
   void RemoveSession(const std::string &session_id);
+  // nullptr restores a new MemorySessionStore.
   void SetSessionStore(std::shared_ptr<SessionStore> store);
+  // Keeps tokens under session_id as Complete does (encrypted where a key
+  // applies, created_at and last_used_at now, indexed for Shared Signals),
+  // for an application that carries a session over from elsewhere.
+  void PutSession(const std::string &session_id, const SessionTokens &tokens);
+  // Keys for a store the application supplies (see CacheKeyProvider); also
+  // the configuration's tokenCache.keys. nullptr: none (the default).
+  void SetCacheKeyProvider(std::shared_ptr<CacheKeyProvider> keys);
+  // The key the store holds a session under: base64url HMAC-SHA-256 under
+  // the provider's index key, or SHA-256 without one. Not a secret.
+  std::string SessionStoreKey(const std::string &session_id) const;
+  // tokenCache.absoluteLifetimeSec (0: off).
+  double SessionAbsoluteLifetimeSec() const;
+  // Writes the subject, sid and email indexes the Shared Signals removal
+  // reads. On when a SignalsReceiver is built for this relying party, or with
+  // tokenCache.sharedSignalsIndex; turn it on in every process that signs
+  // people in when another process runs the receiver.
+  void IndexSessionsForSignals(bool on);
+  // Removes every cached session of a subject ("sub"), of a provider
+  // session ("sid") or of an email address ("email"), through the store and
+  // its indexes, so every process sharing the store sees it. The number of
+  // entries removed.
+  size_t RemoveSessionsOf(const std::string &kind, const std::string &value);
+  // What the receiver does with a Shared Signals event (event type URI): CAEP
+  // session-revoked removes the sessions of the provider session it names,
+  // else every session of the subject; CAEP credential-change and
+  // token-claims-change, RISC sessions-revoked, account-disabled,
+  // account-purged, credential-compromise and identifier-changed remove every
+  // session of the subject. Any other event removes nothing.
+  size_t RemoveSessionsForSignal(const std::string &event_type, const SubjectFields &subject);
+  // The same, ending only sessions signed in at or before created_at_or_before
+  // (seconds since the epoch); a session whose sign-in time is not known
+  // (stored by an earlier version) counts as covered and is removed. What the
+  // receiver uses when it retries a removal some time after the event.
+  // With a cut-off, an entry that cannot be read (its key unknown here, or
+  // the key service not answering) is left in place and the call throws at
+  // the end.
+  size_t RemoveSessionsOf(const std::string &kind, const std::string &value, double created_at_or_before);
+  size_t RemoveSessionsForSignal(const std::string &event_type, const SubjectFields &subject,
+                                 double created_at_or_before);
+  // One removal pass, as the receiver runs it (docs/token-cache.md).
+  struct SessionRemoval {
+    // In: the cut-off, as above (0: none).
+    double created_at_or_before = 0;
+    // In: when set (a retry past the redelivery bound), only these entries
+    // go (store key to sign-in marker, the entry's generation), and only
+    // while they still carry that marker; any other entry is kept. An empty
+    // marker (not known) falls back to the cut-off.
+    const std::map<std::string, std::string> *only = nullptr;
+    // Out: entries removed, counted also when the call throws.
+    size_t removed = 0;
+    // Out: the entries whose removal failed, with their markers (empty when
+    // the entry could not be read at all).
+    std::map<std::string, std::string> failed;
+    // Out: false when an index could not be read, so failed is not the
+    // whole list of what is left.
+    bool listed = true;
+  };
+  size_t RemoveSessionsOf(const std::string &kind, const std::string &value, SessionRemoval &pass);
+  size_t RemoveSessionsForSignal(const std::string &event_type, const SubjectFields &subject,
+                                 SessionRemoval &pass);
 
   // A request to a resource server with an access token from this relying party:
   // Bearer, or DPoP with a proof (and one retry on a use_dpop_nonce challenge).
@@ -307,6 +452,15 @@ struct SignalEvent {
   bool ended = false;
   std::vector<std::string> sessions;
   std::map<std::string, std::string> subject;
+  // Session token cache entries this event removed (RemoveSessionsForSignal),
+  // when the receiver was built for a relying party.
+  size_t cached_sessions_removed = 0;
+  // Set when removing them failed (the store or the key provider). The SET is
+  // then not acknowledged, so the transmitter delivers it again, until
+  // Options::removal_retry_sec after the first failure; then it is refused
+  // and the removal is retried locally (cached_sessions_retried_locally).
+  std::string cached_sessions_error;
+  bool cached_sessions_retried_locally = false;
 };
 
 class SignalsReceiver {
@@ -332,6 +486,30 @@ class SignalsReceiver {
     // Add Subject and Remove Subject (SSF 1.0 8.1.3.2, 8.1.3.3). Default on;
     // a relying party whose ssf.addSubjects is false turns it off too.
     bool add_subjects = true;
+    // With relying_party set: remove the session token cache entries an event
+    // ends (RelyingParty::RemoveSessionsForSignal). Default on.
+    bool remove_cached_sessions = true;
+    // How long a SET whose removal keeps failing is left unacknowledged (so
+    // the transmitter delivers it again), counted from its first failure.
+    // After that the SET is refused and the removal is kept on a local list
+    // (at most 10,000; the oldest dropped with a log) that every poll tries
+    // again until it succeeds. Default 900 (15 minutes); 0 refuses at once.
+    int removal_retry_sec = 900;
+    // The most SETs whose first failure is remembered, and the most removals
+    // on the local list (each); a SET pushed out of the first count is past
+    // its window. Each poll retries at most 100 removals from the list, or
+    // for 2 s, starting where the last poll stopped. Default 10000.
+    int removal_retry_max = 10000;
+    // A removal retried from that list ends only sessions signed in at or
+    // before the SET's iat (its arrival time when it has none) plus this
+    // much, so a person who signed in again after the event keeps that
+    // session. Default 60.
+    int retry_clock_tolerance_sec = 60;
+    // How long after its SET's first failure a removal stays on that list:
+    // past it, the removal is dropped and one error line is written. 0 (the
+    // default): removal_retry_sec plus the relying party's absolute session
+    // lifetime (30 days when that is off) plus 60 s.
+    int local_retry_deadline_sec = 0;
   };
 
   ~SignalsReceiver();
@@ -351,6 +529,8 @@ class SignalsReceiver {
   // One poll in flight: a caller that finds one running waits for it and takes
   // its result. Must not be called from inside a callback of this receiver.
   bool PollOnce();
+  // email: a verified address only (Login::email is one), or empty; an
+  // event that names an address ends the sessions tracked with it.
   void Track(const std::string &local_id, const std::string &person, const std::string &email,
              const std::string &idp_session);
   void Untrack(const std::string &local_id);
@@ -368,6 +548,13 @@ class SignalsReceiver {
 // token from rp (scope ssf.manage by default) with a DPoP proof when the token
 // is DPoP-bound, and rp's tlsCa. rp must outlive the receiver.
 SignalsReceiver::Options SignalsOptionsFor(RelyingParty &rp, const std::string &scope = "ssf.manage");
+
+// Printing never shows a token, a refresh token, a code verifier or a nonce:
+// those members print as <redacted> (or <none> when empty).
+std::ostream &operator<<(std::ostream &out, const SessionTokens &tokens);
+std::ostream &operator<<(std::ostream &out, const Login &login);
+std::ostream &operator<<(std::ostream &out, const Access &access);
+std::ostream &operator<<(std::ostream &out, const Transaction &txn);
 
 }  // namespace iya
 

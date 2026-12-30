@@ -2,10 +2,18 @@
 # suite built with ThreadSanitizer (tests/tsan.sh). TSAN=required (CI) fails the
 # build where TSan cannot run; the default skips it out loud.
 # The demo image below does not run it.
-FROM debian:trixie AS test
+FROM debian:trixie AS deps
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake pkg-config libssl-dev libjansson-dev ca-certificates curl xz-utils && rm -rf /var/lib/apt/lists/*
+# libjwt 3.8.0, the standard JOSE library (src/crypto_table.cpp), built from its
+# release archive checked against a pinned SHA-256 sum (trixie packages 1.17).
+# The script is the one a consumer without such a package runs too.
+COPY scripts/build-crypto-deps.sh /tmp/build-crypto-deps.sh
+RUN sh /tmp/build-crypto-deps.sh /usr/local && rm /tmp/build-crypto-deps.sh
+
+FROM deps AS test
 ARG TSAN=auto
 # python3 and openssl run scripts/trust_chain.py in tests/trust.c.
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake pkg-config libssl-dev ca-certificates git python3 openssl && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake pkg-config libssl-dev libjansson-dev ca-certificates git python3 openssl && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 # Only what the build and the suite read, so a new trust chain in demo/ does not
 # rebuild or retest anything.
@@ -41,8 +49,8 @@ RUN cmake -S . -B /tmp/build-nopep -DCMAKE_BUILD_TYPE=Release -DIYA_OIDC_PEP=OFF
        -Diya_oidc_EXPECTED_VERSION=$(tr -d '[:space:]' < VERSION) >/dev/null \
     && cmake --build /tmp/consumer-nopep >/dev/null && /tmp/consumer-nopep/consumer >/dev/null
 
-FROM debian:trixie AS build
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake pkg-config libssl-dev ca-certificates git && rm -rf /var/lib/apt/lists/*
+FROM deps AS build
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake pkg-config libssl-dev libjansson-dev ca-certificates git && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY CMakeLists.txt VERSION ./
 COPY cmake cmake
@@ -53,7 +61,9 @@ COPY demo/main.cpp demo/main.cpp
 RUN cmake -S . -B /tmp/build -DCMAKE_BUILD_TYPE=Release -DIYA_OIDC_PEP=ON && cmake --build /tmp/build --target oidc-caep-risc-demo
 
 FROM debian:trixie-slim
-RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl curl ca-certificates libssl3 && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl curl ca-certificates libssl3 libjansson4 && rm -rf /var/lib/apt/lists/*
+COPY --from=deps /usr/local/lib/libjwt.so* /usr/local/lib/
+RUN ldconfig
 WORKDIR /app
 COPY --from=build /tmp/build/oidc-caep-risc-demo /app/oidc-caep-risc-demo
 COPY scripts scripts

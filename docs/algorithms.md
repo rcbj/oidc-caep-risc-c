@@ -84,6 +84,118 @@ Read from the code: `src/signer.cpp` (`Signer`) makes every signature with OpenS
 - **Keys for registration:** `iya::GenerateSigningKey(alg, kid)` (`iya_oidc_generate_signing_key`) makes a private JWK for any algorithm above; `iya::PublicSigningJwk` gives a key's public JWK; `RelyingParty::ClientJwks()` (`iya_oidc_client_jwks`) returns the JWK Set to register (`jwks`): the assertion key (`use` `sig`, its `kid` and `alg`) and every `encryptionKeys` key, public members only.
 - **Verified against iya-sts:** `tests/outbound.cpp` (`TestTheRelyingPartySignsWithEveryAlgorithm`) has the relying party sign a client assertion and a DPoP proof with every algorithm, which the stub provider verifies; with `OUTBOUND_ARTIFACTS=<dir>` it writes them in the input format of sig-interop-vectors/outbound/tools/sts-verify.mjs, which runs iya-sts's own verifiers over them (not in CI: the iya-sts image is not public). `TestEveryOfferedAlgorithmSignsAndVerifies` fails if an algorithm offered has no passing sign-and-verify.
 
+### Request size with post-quantum DPoP
+
+A request bound with DPoP carries the access token and the proof in its headers, and post-quantum signatures make both large: about 18,200 characters when both are signed with ML-DSA-87, and about 13,500 with ML-DSA-65. This library sends such a request whole. The API or proxy that receives it must accept at least 32 KB of request headers; many stop at 8 or 16 KB by default and answer 431 (`UserInfo` then throws an `OidcError` that names the status; `iya_oidc_userinfo` puts the same message in its `iya_oidc_error`). Until yours accepts that much, `dpopAlg` can stay classical (`ES256`, the default).
+
+## Which library carries each algorithm
+
+Every algorithm below has one row in `src/crypto_table.cpp`, the only place a provider is chosen. **standard** is a released, widely used library: [libjwt](https://github.com/benmcollins/libjwt) 3.8.0 (MPL-2.0), which verifies JWS (RSA PKCS#1 v1.5, ECDSA, EdDSA and the HMAC of an ID Token or UserInfo response) and decrypts JWE (`RSA-OAEP-256` and `ECDH-ES` with or without AES key wrap, every listed `enc`). **iya** is this library's own code on OpenSSL 3.5, kept for what no released libjwt carries yet: RSASSA-PSS, ML-DSA, SLH-DSA, the composites, the RFC 9864 name `Ed25519`, ML-KEM and HPKE JWE, and JWS signing (libjwt 3.8.0 builds the protected header itself, and this library signs headers it builds: DPoP proofs, client assertions). Moving a row is a one-line change once the release in its last column exists and the vectors in `tests/vectors` pass on it; `crypto_table_tests TestEveryIyaRowNamesWhatItWaitsFor` prints that list.
+
+The rules are this library's whichever provider runs: the key comes from the provider's or transmitter's JWKS by `kid`, never from the token; RSA keys of 2048 bits or more; an HMAC secret at least as long as the hash; `none`, and HMAC on a Security Event Token, are refused before any provider is asked; `RSA1_5`, `dir`, AES key wrap and AES-GCM key wrap with a shared key, PBES2, `zip` and `crit` are refused; CBC content encryption needs `allowCbcJwe`; base64url segments are decoded strictly; claims (`exp`, `iat`, `at_hash` and the rest) are checked by this library, never the provider; and every decryption failure is the one error. PSS (`PS256`, `PS384`, `PS512`) is verified by this library's code with salt length equal to the hash length. A compact token longer than 1 MiB is refused on every row, before either provider is asked; libjwt's own JSON limits (jansson's) apply in addition on the standard rows only, and this library's JSON parser reads the header and payload on both, refusing a member name that appears twice in one object.
+
+| Algorithm | Use | Provider | Library | Moves to the standard library with |
+|---|---|---|---|---|
+| `RS256` | JWS, verified | standard | libjwt 3.8.0 | — |
+| `RS384` | JWS, verified | standard | libjwt 3.8.0 | — |
+| `RS512` | JWS, verified | standard | libjwt 3.8.0 | — |
+| `PS256` | JWS, verified | iya | OpenSSL | a libjwt release that verifies RSASSA-PSS with the salt length fixed to the hash length (RFC 7518 section 3.5) |
+| `PS384` | JWS, verified | iya | OpenSSL | a libjwt release that verifies RSASSA-PSS with the salt length fixed to the hash length (RFC 7518 section 3.5) |
+| `PS512` | JWS, verified | iya | OpenSSL | a libjwt release that verifies RSASSA-PSS with the salt length fixed to the hash length (RFC 7518 section 3.5) |
+| `ES256` | JWS, verified | standard | libjwt 3.8.0 | — |
+| `ES384` | JWS, verified | standard | libjwt 3.8.0 | — |
+| `ES512` | JWS, verified | standard | libjwt 3.8.0 | — |
+| `ES256K` | JWS, verified | standard | libjwt 3.8.0 | — |
+| `EdDSA` | JWS, verified | standard | libjwt 3.8.0 | — |
+| `Ed25519` | JWS, verified | iya | OpenSSL | a libjwt release with the RFC 9864 fully-specified name Ed25519 |
+| `ML-DSA-44` | JWS, verified | iya | OpenSSL | a libjwt release with ML-DSA (RFC 9964) on by default, not behind the experimental WITH_ML_DSA |
+| `ML-DSA-65` | JWS, verified | iya | OpenSSL | a libjwt release with ML-DSA (RFC 9964) on by default, not behind the experimental WITH_ML_DSA |
+| `ML-DSA-87` | JWS, verified | iya | OpenSSL | a libjwt release with ML-DSA (RFC 9964) on by default, not behind the experimental WITH_ML_DSA |
+| `SLH-DSA-SHA2-128s` | JWS, verified | iya | OpenSSL | a libjwt release with SLH-DSA in JOSE (draft-ietf-cose-sphincs-plus) |
+| `SLH-DSA-SHAKE-128s` | JWS, verified | iya | OpenSSL | a libjwt release with SLH-DSA in JOSE (draft-ietf-cose-sphincs-plus) |
+| `ML-DSA-44-ES256` | JWS, verified | iya | OpenSSL | a libjwt release with draft-ietf-jose-pq-composite-sigs |
+| `ML-DSA-65-ES256` | JWS, verified | iya | OpenSSL | a libjwt release with draft-ietf-jose-pq-composite-sigs |
+| `ML-DSA-65-ES384` | JWS, verified | iya | OpenSSL | a libjwt release with draft-ietf-jose-pq-composite-sigs |
+| `ML-DSA-87-ES384` | JWS, verified | iya | OpenSSL | a libjwt release with draft-ietf-jose-pq-composite-sigs |
+| `ML-DSA-44-Ed25519` | JWS, verified | iya | OpenSSL | a libjwt release with draft-ietf-jose-pq-composite-sigs |
+| `ML-DSA-65-Ed25519` | JWS, verified | iya | OpenSSL | a libjwt release with draft-ietf-jose-pq-composite-sigs |
+| `ML-DSA-87-Ed448` | JWS, verified | iya | OpenSSL | a libjwt release with draft-ietf-jose-pq-composite-sigs |
+| `HS256` | JWS HMAC, verified | standard | libjwt 3.8.0 | — |
+| `HS384` | JWS HMAC, verified | standard | libjwt 3.8.0 | — |
+| `HS512` | JWS HMAC, verified | standard | libjwt 3.8.0 | — |
+| `RS256` | JWS, signed | iya | OpenSSL | a libjwt release that signs a JWS signing input the caller builds (3.8.0's jwt_builder writes the protected header and the claims itself, and this library signs headers it builds: DPoP proofs, client assertions, request objects) |
+| `RS384` | JWS, signed | iya | OpenSSL | a libjwt release that signs a JWS signing input the caller builds (3.8.0's jwt_builder writes the protected header and the claims itself, and this library signs headers it builds: DPoP proofs, client assertions, request objects) |
+| `RS512` | JWS, signed | iya | OpenSSL | a libjwt release that signs a JWS signing input the caller builds (3.8.0's jwt_builder writes the protected header and the claims itself, and this library signs headers it builds: DPoP proofs, client assertions, request objects) |
+| `PS256` | JWS, signed | iya | OpenSSL | a libjwt release that signs a JWS signing input the caller builds (3.8.0's jwt_builder writes the protected header and the claims itself, and this library signs headers it builds: DPoP proofs, client assertions, request objects) |
+| `PS384` | JWS, signed | iya | OpenSSL | a libjwt release that signs a JWS signing input the caller builds (3.8.0's jwt_builder writes the protected header and the claims itself, and this library signs headers it builds: DPoP proofs, client assertions, request objects) |
+| `PS512` | JWS, signed | iya | OpenSSL | a libjwt release that signs a JWS signing input the caller builds (3.8.0's jwt_builder writes the protected header and the claims itself, and this library signs headers it builds: DPoP proofs, client assertions, request objects) |
+| `ES256` | JWS, signed | iya | OpenSSL | a libjwt release that signs a JWS signing input the caller builds (3.8.0's jwt_builder writes the protected header and the claims itself, and this library signs headers it builds: DPoP proofs, client assertions, request objects) |
+| `ES384` | JWS, signed | iya | OpenSSL | a libjwt release that signs a JWS signing input the caller builds (3.8.0's jwt_builder writes the protected header and the claims itself, and this library signs headers it builds: DPoP proofs, client assertions, request objects) |
+| `ES512` | JWS, signed | iya | OpenSSL | a libjwt release that signs a JWS signing input the caller builds (3.8.0's jwt_builder writes the protected header and the claims itself, and this library signs headers it builds: DPoP proofs, client assertions, request objects) |
+| `ES256K` | JWS, signed | iya | OpenSSL | a libjwt release that signs a JWS signing input the caller builds (3.8.0's jwt_builder writes the protected header and the claims itself, and this library signs headers it builds: DPoP proofs, client assertions, request objects) |
+| `EdDSA` | JWS, signed | iya | OpenSSL | a libjwt release that signs a JWS signing input the caller builds (3.8.0's jwt_builder writes the protected header and the claims itself, and this library signs headers it builds: DPoP proofs, client assertions, request objects) |
+| `ML-DSA-44` | JWS, signed | iya | OpenSSL | a libjwt release that signs a JWS signing input the caller builds (3.8.0's jwt_builder writes the protected header and the claims itself, and this library signs headers it builds: DPoP proofs, client assertions, request objects) |
+| `ML-DSA-65` | JWS, signed | iya | OpenSSL | a libjwt release that signs a JWS signing input the caller builds (3.8.0's jwt_builder writes the protected header and the claims itself, and this library signs headers it builds: DPoP proofs, client assertions, request objects) |
+| `ML-DSA-87` | JWS, signed | iya | OpenSSL | a libjwt release that signs a JWS signing input the caller builds (3.8.0's jwt_builder writes the protected header and the claims itself, and this library signs headers it builds: DPoP proofs, client assertions, request objects) |
+| `SLH-DSA-SHA2-128s` | JWS, signed | iya | OpenSSL | a libjwt release that signs a JWS signing input the caller builds (3.8.0's jwt_builder writes the protected header and the claims itself, and this library signs headers it builds: DPoP proofs, client assertions, request objects) |
+| `SLH-DSA-SHAKE-128s` | JWS, signed | iya | OpenSSL | a libjwt release that signs a JWS signing input the caller builds (3.8.0's jwt_builder writes the protected header and the claims itself, and this library signs headers it builds: DPoP proofs, client assertions, request objects) |
+| `ML-DSA-44-ES256` | JWS, signed | iya | OpenSSL | a libjwt release that signs a JWS signing input the caller builds (3.8.0's jwt_builder writes the protected header and the claims itself, and this library signs headers it builds: DPoP proofs, client assertions, request objects) |
+| `ML-DSA-65-ES256` | JWS, signed | iya | OpenSSL | a libjwt release that signs a JWS signing input the caller builds (3.8.0's jwt_builder writes the protected header and the claims itself, and this library signs headers it builds: DPoP proofs, client assertions, request objects) |
+| `ML-DSA-65-ES384` | JWS, signed | iya | OpenSSL | a libjwt release that signs a JWS signing input the caller builds (3.8.0's jwt_builder writes the protected header and the claims itself, and this library signs headers it builds: DPoP proofs, client assertions, request objects) |
+| `ML-DSA-87-ES384` | JWS, signed | iya | OpenSSL | a libjwt release that signs a JWS signing input the caller builds (3.8.0's jwt_builder writes the protected header and the claims itself, and this library signs headers it builds: DPoP proofs, client assertions, request objects) |
+| `ML-DSA-44-Ed25519` | JWS, signed | iya | OpenSSL | a libjwt release that signs a JWS signing input the caller builds (3.8.0's jwt_builder writes the protected header and the claims itself, and this library signs headers it builds: DPoP proofs, client assertions, request objects) |
+| `ML-DSA-65-Ed25519` | JWS, signed | iya | OpenSSL | a libjwt release that signs a JWS signing input the caller builds (3.8.0's jwt_builder writes the protected header and the claims itself, and this library signs headers it builds: DPoP proofs, client assertions, request objects) |
+| `ML-DSA-87-Ed448` | JWS, signed | iya | OpenSSL | a libjwt release that signs a JWS signing input the caller builds (3.8.0's jwt_builder writes the protected header and the claims itself, and this library signs headers it builds: DPoP proofs, client assertions, request objects) |
+| `RSA-OAEP-256` | JWE, key management | standard | libjwt 3.8.0 | — |
+| `ECDH-ES` | JWE, key management | standard | libjwt 3.8.0 | — |
+| `ECDH-ES+A128KW` | JWE, key management | standard | libjwt 3.8.0 | — |
+| `ECDH-ES+A192KW` | JWE, key management | standard | libjwt 3.8.0 | — |
+| `ECDH-ES+A256KW` | JWE, key management | standard | libjwt 3.8.0 | — |
+| `ML-KEM-512` | JWE, key management | iya | OpenSSL | a libjwt release with ML-KEM JWE (draft-ietf-jose-pqc-kem) |
+| `ML-KEM-768` | JWE, key management | iya | OpenSSL | a libjwt release with ML-KEM JWE (draft-ietf-jose-pqc-kem) |
+| `ML-KEM-1024` | JWE, key management | iya | OpenSSL | a libjwt release with ML-KEM JWE (draft-ietf-jose-pqc-kem) |
+| `ML-KEM-512+A128KW` | JWE, key management | iya | OpenSSL | a libjwt release with ML-KEM JWE (draft-ietf-jose-pqc-kem) |
+| `ML-KEM-768+A192KW` | JWE, key management | iya | OpenSSL | a libjwt release with ML-KEM JWE (draft-ietf-jose-pqc-kem) |
+| `ML-KEM-1024+A256KW` | JWE, key management | iya | OpenSSL | a libjwt release with ML-KEM JWE (draft-ietf-jose-pqc-kem) |
+| `HPKE-0` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-1` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-2` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-3` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-4` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-5` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-6` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-7` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-8` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-9` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-10` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-11` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-12` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-13` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-14` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-15` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-16` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-0-KE` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-1-KE` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-2-KE` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-3-KE` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-5-KE` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-7-KE` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-8-KE` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-9-KE` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-10-KE` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-11-KE` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-12-KE` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-13-KE` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-14-KE` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-15-KE` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `HPKE-16-KE` | JWE, key management | iya | OpenSSL | a libjwt release with HPKE JWE (draft-ietf-jose-hpke-encrypt) |
+| `A128GCM` | JWE, content | standard | libjwt 3.8.0 | — |
+| `A192GCM` | JWE, content | standard | libjwt 3.8.0 | — |
+| `A256GCM` | JWE, content | standard | libjwt 3.8.0 | — |
+| `A128CBC-HS256` | JWE, content | standard | libjwt 3.8.0 | — |
+| `A192CBC-HS384` | JWE, content | standard | libjwt 3.8.0 | — |
+| `A256CBC-HS512` | JWE, content | standard | libjwt 3.8.0 | — |
+
 ## Encryption algorithms
 
 The library decrypts; it encrypts nothing (no request objects are sent, encrypted or not). With `encryptionKeys` it opens JWE (RFC 7516, compact) ID Tokens (code and refresh grants) and UserInfo responses (`application/jwt`) that iya-sts encrypts to the client (`src/jwe.cpp`, OpenSSL 3.5). The inner token must be a signed JWS (nested JWT, signed then encrypted, `cty` `JWT`), which is then verified as in [Verified](#verified); an encrypted but unsigned token is refused. The ID Token kept for `id_token_hint` is the inner signed one (OpenID Connect Core 3.1.2.1).
