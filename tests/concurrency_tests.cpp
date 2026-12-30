@@ -306,6 +306,9 @@ struct HoldingStore : iya::SessionStore {
   iya::MemorySessionStore inner;
   std::string held;
   std::string other;
+  // The keys the store holds them under (hashes of the ids).
+  std::string held_key;
+  std::string other_key;
   std::mutex mu;
   std::condition_variable cv;
   int held_gets = 0;
@@ -315,7 +318,7 @@ struct HoldingStore : iya::SessionStore {
   std::atomic<bool> armed{false};  // set once both sessions are signed in
   bool Get(const std::string &id, iya::SessionTokens &out) override {
     bool got = inner.Get(id, out);
-    if (armed && id == held) {
+    if (armed && id == held_key) {
       std::unique_lock<std::mutex> lock(mu);
       if (++held_gets == 2) {
         reached = true;
@@ -327,7 +330,7 @@ struct HoldingStore : iya::SessionStore {
   }
   void Put(const std::string &id, const iya::SessionTokens &tokens) override {
     inner.Put(id, tokens);
-    if (armed && id == other) {
+    if (armed && id == other_key) {
       std::lock_guard<std::mutex> lock(mu);
       other_put = true;
       cv.notify_all();
@@ -344,6 +347,8 @@ int SessionsRefreshInParallel() {
     store->held = "P-a-" + std::to_string(round);
     store->other = "P-b-" + std::to_string(round);
     rp->SetSessionStore(store);
+    store->held_key = rp->SessionStoreKey(store->held);
+    store->other_key = rp->SessionStoreKey(store->other);
     iya_test_provider_set_expires_in(provider.stub, 20);
     SignIn(*rp, "user-a", store->held);
     SignIn(*rp, "user-b", store->other);
@@ -379,6 +384,8 @@ struct SignOutStore : iya::SessionStore {
   iya::MemorySessionStore inner;
   iya::RelyingParty *rp = nullptr;
   std::string target;
+  // The key the store holds target under (a hash of it, never the id).
+  std::string target_key;
   std::atomic<int> gets{0};
   std::thread remover;
   std::mutex mu;
@@ -386,9 +393,9 @@ struct SignOutStore : iya::SessionStore {
   bool removed = false;
   bool Get(const std::string &id, iya::SessionTokens &out) override {
     bool got = inner.Get(id, out);
-    if (id == target && ++gets == 2) {
-      remover = std::thread([this, id] {
-        rp->RemoveSession(id);
+    if (id == target_key && ++gets == 2) {
+      remover = std::thread([this] {
+        rp->RemoveSession(target);
         std::lock_guard<std::mutex> lock(mu);
         removed = true;
         cv.notify_all();
@@ -397,7 +404,7 @@ struct SignOutStore : iya::SessionStore {
     return got;
   }
   void Put(const std::string &id, const iya::SessionTokens &tokens) override {
-    if (id == target && gets >= 2) {
+    if (id == target_key && gets >= 2) {
       std::unique_lock<std::mutex> lock(mu);
       cv.wait_for(lock, std::chrono::seconds(2), [&] { return removed; });
     }
@@ -415,6 +422,7 @@ int SignOutDuringRefresh() {
     store->rp = rp.get();
     store->target = "D-" + std::to_string(round);
     rp->SetSessionStore(store);
+    store->target_key = rp->SessionStoreKey(store->target);
     iya_test_provider_set_expires_in(provider.stub, 20);
     SignIn(*rp, "user-1", store->target);
     iya_test_provider_set_expires_in(provider.stub, 300);
@@ -424,7 +432,7 @@ int SignOutDuringRefresh() {
     }
     if (store->remover.joinable()) store->remover.join();
     iya::SessionTokens left;
-    bool present = store->inner.Get(store->target, left);
+    bool present = store->inner.Get(store->target_key, left);
     rp->SetSessionStore(nullptr);
     if (!store->removed) return Fail("the sign-out did not run");
     if (present) return Fail("round " + std::to_string(round) + ": the refresh put the signed-out session back");

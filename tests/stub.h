@@ -69,6 +69,8 @@ int iya_test_tx_dpop_challenges(iya_test_tx *tx);
 int iya_test_tx_ack_count(iya_test_tx *tx);
 const char *iya_test_tx_ack_at(iya_test_tx *tx, int index);
 const char *iya_test_tx_err(iya_test_tx *tx, const char *jti);
+/* The iat of SETs delivered from now on: now plus this many seconds. */
+void iya_test_tx_set_iat_offset(iya_test_tx *tx, long long seconds);
 const char *iya_test_tx_verify_state(iya_test_tx *tx);
 int iya_test_tx_verify_status(iya_test_tx *tx);
 /* Publish Add and Remove Subject endpoints (each answering after delay_ms). */

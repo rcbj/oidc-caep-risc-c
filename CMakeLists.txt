@@ -56,11 +56,13 @@ add_library(iya_oidc
   src/json.cpp
   src/jwe.cpp
   src/rp.cpp
+  src/session_cache.cpp
   src/sigalg.cpp
   src/crypto_table.cpp
   src/jose_std.cpp
   src/signer.cpp
   src/ssf.cpp
+  src/token_cache.cpp
   src/util.cpp)
 if(IYA_OIDC_PEP)
   target_sources(iya_oidc PRIVATE src/pep.cpp)
@@ -154,6 +156,7 @@ set(IYA_TESTS
   TestTypAndAtHashAreRequired
   TestCreateAppliesTheSameRules
   TestSessionTokenCache
+  TestTokenCacheCApi
 )
 foreach(name ${IYA_TESTS})
   add_test(NAME ${name} COMMAND oidc_tests ${name})
@@ -261,6 +264,52 @@ if(TARGET oidc_tests)
   add_test(NAME concurrency_DemoServesUsersConcurrently
            COMMAND oidc_concurrency_tests concurrency_DemoServesUsersConcurrently $<TARGET_FILE:oidc-caep-risc-demo>)
   set_tests_properties(concurrency_DemoServesUsersConcurrently PROPERTIES TIMEOUT 120)
+  # The session token cache (tests/token_cache_tests.cpp, docs/token-cache.md).
+  add_executable(oidc_token_cache_tests tests/token_cache_tests.cpp tests/stub.cpp)
+  target_include_directories(oidc_token_cache_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  target_link_libraries(oidc_token_cache_tests PRIVATE iya_oidc Threads::Threads)
+  set(IYA_TOKEN_CACHE_TESTS
+    tc_EnvelopeRoundTrip
+    tc_MemoryStoreEncrypts
+    tc_AppStoreWithoutKeys
+    tc_ProviderAndRotation
+    tc_ProviderUnavailable
+    tc_ReSignInDuringRefresh
+    tc_IndexCapSignsOutOldest
+    tc_IndexFailureFailsSignIn
+    tc_SignalNotAckedOnFailure
+    tc_AccountEventEndsEveryTrackedSession
+    tc_UnknownKidNotAcked
+    tc_IndexKinds
+    tc_IndexPrunesGone
+    tc_InvalidGrantNewGeneration
+    tc_RemovalRetriedLocally
+    tc_SessionOnlyUnknownKidNotAcked
+    tc_RetryEndsOnlyEarlierSignIns
+    tc_OnEndThrowsAfterRemovals
+    tc_EvictedFailureIsPastWindow
+    tc_RetryBudgetPerPoll
+    tc_OldIatIsPastWindow
+    tc_RetryWithKeysDownKeepsLaterSignIn
+    tc_RedeliveryKeepsLaterSignIn
+    tc_RetryRemovesOnlyCapturedSignIns
+    tc_LocalRetryDeadlineDrops
+    tc_LocalRetryDeadlineBoundary
+    tc_ChangedMarkerIsBad
+    tc_UnverifiedEmailIsNotTaken
+    tc_SignOutWithKeysDown
+    tc_Lifetimes
+    tc_SignalsRemoveExactly
+    tc_Redaction
+    tc_Hardening
+    tc_concurrency_RefreshAcrossProcesses
+    tc_concurrency_SignOutRacesRefresh
+    tc_concurrency_RevocationUnderLoad
+  )
+  foreach(name ${IYA_TOKEN_CACHE_TESTS})
+    add_test(NAME ${name} COMMAND oidc_token_cache_tests ${name})
+    set_tests_properties(${name} PROPERTIES TIMEOUT 120)
+  endforeach()
 endif()
 if(IYA_OIDC_PEP)
   add_executable(oidc_pep_tests tests/pep_tests.cpp)

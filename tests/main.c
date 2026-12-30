@@ -31,6 +31,7 @@ int TestIdTokenAlgorithms(void);
 int TestTypAndAtHashAreRequired(void);
 int TestCreateAppliesTheSameRules(void);
 int TestSessionTokenCache(void);
+int TestTokenCacheCApi(void);
 
 int main(int argc, char **argv) {
   struct {
@@ -63,6 +64,7 @@ int main(int argc, char **argv) {
       {"TestTypAndAtHashAreRequired", TestTypAndAtHashAreRequired},
       {"TestCreateAppliesTheSameRules", TestCreateAppliesTheSameRules},
       {"TestSessionTokenCache", TestSessionTokenCache},
+      {"TestTokenCacheCApi", TestTokenCacheCApi},
   };
   if (argc != 2) {
     fprintf(stderr, "usage: oidc_tests <TestName>\n");

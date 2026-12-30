@@ -11,6 +11,9 @@
 #include <ctime>
 #include <filesystem>
 #include <mutex>
+#include <set>
+#include <functional>
+#include <exception>
 #include <optional>
 #include <utility>
 
@@ -25,6 +28,9 @@
 #include "http.hpp"
 #include "json.hpp"
 #include "util.hpp"
+
+#include "session_cache.hpp"
+#include "token_cache.hpp"
 
 #ifdef IYA_OIDC_HAS_PEP
 #include "pep_wire.hpp"
@@ -360,6 +366,60 @@ std::string JoinSpace(const std::vector<std::string> &parts) {
   return out;
 }
 
+// tokenCache (docs/token-cache.md): every member optional. idleTimeoutSec
+// (86400) and absoluteLifetimeSec (2592000), 0 turning that one off; keys,
+// [{kid, key}] with key 32 bytes in base64url (inline, env:NAME or
+// file:PATH), the first current; indexKey the same, required with keys;
+// sharedSignalsIndex true or false.
+J TokenCacheSection(const J *raw, const std::string &base) {
+  if (!raw || raw->type == JType::Null) return J::nul();
+  if (raw->type != JType::Object) throw OidcError("config", "tokenCache must be an object");
+  J out = J::obj();
+  for (const char *name : {"idleTimeoutSec", "absoluteLifetimeSec"}) {
+    const J *v = raw->find(name);
+    if (!v || v->type == JType::Null) continue;
+    double seconds = 0;
+    if (!AsFloat(v, seconds) || seconds < 0)
+      throw OidcError("config", Fmt("tokenCache.%s must be a number of seconds, 0 or more", name));
+    out.set(name, J::floating(seconds));
+  }
+  const J *index_v = raw->find("sharedSignalsIndex");
+  if (index_v && index_v->type != JType::Null) {
+    if (index_v->type != JType::Bool) throw OidcError("config", "tokenCache.sharedSignalsIndex must be true or false");
+    out.set("sharedSignalsIndex", *index_v);
+  }
+  auto key_of = [&](const J *v, const std::string &what) {
+    if (!v || v->type != JType::String || Trim(v->s).empty()) throw OidcError("config", what + " is required");
+    std::string text = Trim(SecretValue(Trim(v->s), base, what));
+    std::string bytes;
+    bool ok = tokencache::UnB64Url(text, bytes) && bytes.size() == tokencache::kKeyBytes;
+    tokencache::Wipe(bytes);
+    if (!ok) throw OidcError("config", what + " must be 32 bytes in base64url");
+    return text;
+  };
+  const J *keys = raw->find("keys");
+  if (keys && keys->type != JType::Null) {
+    if (keys->type != JType::Array || keys->a.empty())
+      throw OidcError("config", "tokenCache.keys must be a list of {kid, key}");
+    J list = J::arr();
+    for (const auto &item : keys->a) {
+      if (item.type != JType::Object) throw OidcError("config", "tokenCache.keys must be a list of {kid, key}");
+      std::string kid = Trim(Sprint(item.find("kid")));
+      if (!tokencache::ValidKid(kid))
+        throw OidcError("config", "tokenCache.keys: a kid must be 1 to 64 of A-Z a-z 0-9 . _ -");
+      J one = J::obj();
+      one.set("kid", J::str(kid));
+      one.set("key", J::str(key_of(item.find("key"), "tokenCache key " + kid)));
+      list.a.push_back(one);
+    }
+    out.set("keys", list);
+    out.set("indexKey", J::str(key_of(raw->find("indexKey"), "tokenCache.indexKey")));
+  } else if (raw->find("indexKey") && raw->find("indexKey")->type != JType::Null) {
+    throw OidcError("config", "tokenCache.indexKey is used only with tokenCache.keys");
+  }
+  return out;
+}
+
 J Resolve(const J &raw, const std::string &base) {
   if (raw.type != JType::Object) throw OidcError("config", "the configuration must be a JSON object");
   std::string client_id = Trim(FirstString(raw, {"clientId", "client_id"}));
@@ -646,6 +706,8 @@ J Resolve(const J &raw, const std::string &base) {
   if (!signals) out.set("signals", J::boolean(false));
   if (has_ssf) out.set("ssf", ssf);
   if (pep && pep->type == JType::Object) out.set("pep", *pep);
+  J token_cache = TokenCacheSection(raw.find("tokenCache"), base);
+  if (token_cache.type == JType::Object) out.set("tokenCache", token_cache);
   return out;
 }
 
@@ -840,6 +902,15 @@ std::string ClaimString(const J &claims, const char *name) {
   return v->s;
 }
 
+// The email claim only when email_verified is true: an address the
+// provider has not verified names nobody, and a Shared Signals event that
+// names an address must not reach a session through it.
+std::string VerifiedEmail(const J &claims) {
+  const J *v = claims.find("email_verified");
+  bool verified = v && ((v->type == JType::Bool && v->b) || (v->type == JType::String && v->s == "true"));
+  return verified ? ClaimString(claims, "email") : std::string();
+}
+
 Login LoginFrom(const TokenResp &tokens, const J &claims) {
   Login login;
   login.subject = Sprint(claims.find("sub"));
@@ -848,7 +919,7 @@ Login LoginFrom(const TokenResp &tokens, const J &claims) {
   login.access_token = tokens.access;
   login.id_token = tokens.id_token;
   login.token_type = tokens.type;
-  login.email = ClaimString(claims, "email");
+  login.email = VerifiedEmail(claims);
   login.name = ClaimString(claims, "name");
   login.preferred_username = ClaimString(claims, "preferred_username");
   login.sid = ClaimString(claims, "sid");
@@ -972,32 +1043,6 @@ std::string ResolveConfigJSON(const std::string &raw_json, const std::string &ba
 
 SessionStore::~SessionStore() = default;
 
-struct MemorySessionStore::Impl {
-  std::mutex mu;
-  std::map<std::string, SessionTokens> entries;
-};
-
-MemorySessionStore::MemorySessionStore() : impl_(std::make_unique<Impl>()) {}
-MemorySessionStore::~MemorySessionStore() = default;
-
-bool MemorySessionStore::Get(const std::string &session_id, SessionTokens &out) {
-  std::lock_guard<std::mutex> lock(impl_->mu);
-  auto it = impl_->entries.find(session_id);
-  if (it == impl_->entries.end()) return false;
-  out = it->second;
-  return true;
-}
-
-void MemorySessionStore::Put(const std::string &session_id, const SessionTokens &tokens) {
-  std::lock_guard<std::mutex> lock(impl_->mu);
-  impl_->entries[session_id] = tokens;
-}
-
-void MemorySessionStore::Remove(const std::string &session_id) {
-  std::lock_guard<std::mutex> lock(impl_->mu);
-  impl_->entries.erase(session_id);
-}
-
 std::string ResourceResponse::header(const std::string &name) const {
   std::string want = ToLower(name);
   for (const auto &kv : headers)
@@ -1070,7 +1115,9 @@ struct RelyingParty::Impl {
   Access cc_token;
   double cc_until = 0;
   bool cc_set = false;
-  std::shared_ptr<SessionStore> sessions = std::make_shared<MemorySessionStore>();
+  // The session token cache (src/session_cache.cpp). session_slots is keyed
+  // by the store key, so a removal through an index reaches the same slot.
+  SessionCache cache;
   KeyedSlots<SessionSlot> session_slots;
   // One JWKS fetch in flight; callers that arrive meanwhile take its result.
   SingleFlight<std::vector<J>> jwks_flight;
@@ -1108,11 +1155,6 @@ struct RelyingParty::Impl {
   }
 
   std::string Ca() const { return CaOf(config); }
-
-  std::shared_ptr<SessionStore> Sessions() {
-    std::lock_guard<std::mutex> lock(mu);
-    return sessions;
-  }
 
   std::vector<J> Keys(bool force) {
     {
@@ -1415,6 +1457,38 @@ std::unique_ptr<RelyingParty> RelyingParty::Create(const std::string &config_jso
   return Make(Stringify(Resolve(config, "")));
 }
 
+namespace {
+
+// A resolved tokenCache section onto the cache: lifetimes, the index switch,
+// and a static key provider when keys are given.
+void ApplyTokenCache(const J *section, SessionCache &cache) {
+  SessionCache::Settings settings;
+  if (section && section->type == JType::Object) {
+    double seconds = 0;
+    if (AsFloat(section->find("idleTimeoutSec"), seconds)) settings.idle_timeout_sec = seconds;
+    if (AsFloat(section->find("absoluteLifetimeSec"), seconds)) settings.absolute_lifetime_sec = seconds;
+    settings.index = IsExactTrue(section->find("sharedSignalsIndex"));
+    const J *keys = section->find("keys");
+    if (keys && keys->type == JType::Array && !keys->a.empty()) {
+      std::vector<std::pair<std::string, std::string>> list;
+      auto bytes_of = [](const std::string &text) {
+        std::string bytes;
+        if (!tokencache::UnB64Url(text, bytes)) throw OidcError("config", "a tokenCache key is not base64url");
+        return bytes;
+      };
+      for (const auto &item : keys->a)
+        list.emplace_back(Sprint(item.find("kid")), bytes_of(Sprint(item.find("key"))));
+      std::string index = bytes_of(Sprint(section->find("indexKey")));
+      cache.SetKeys(StaticCacheKeyProvider(list, index));
+      for (auto &kv : list) tokencache::Wipe(kv.second);
+      tokencache::Wipe(index);
+    }
+  }
+  cache.Configure(settings);
+}
+
+}  // namespace
+
 std::unique_ptr<RelyingParty> RelyingParty::Make(const std::string &resolved_json) {
   J config = Parse(resolved_json);
   std::string method = Sprint(config.find("tokenEndpointAuthMethod"));
@@ -1584,6 +1658,7 @@ std::unique_ptr<RelyingParty> RelyingParty::Make(const std::string &resolved_jso
                       "pep is configured, and this build has no embedded PEP (build with -DIYA_OIDC_PEP=ON)");
   }
 #endif
+  ApplyTokenCache(config.find("tokenCache"), impl->cache);
   impl->config = std::move(config);
   impl->metadata = std::move(metadata);
   return std::unique_ptr<RelyingParty>(new RelyingParty(std::move(impl)));
@@ -1780,7 +1855,7 @@ Login RelyingParty::Complete(const std::map<std::string, std::string> &query, co
     throw OidcError("validation", "the provider signed in a different account from the one requested");
   Login login = LoginFrom(tokens, claims);
   login.session_id = session_id.empty() ? RandomToken() : session_id;
-  impl_->Sessions()->Put(login.session_id, TokensOf(login));
+  impl_->cache.Insert(impl_->cache.Slot(login.session_id), TokensOf(login));
   return login;
 }
 
@@ -1916,7 +1991,8 @@ std::string RelyingParty::EndSessionURL(const EndSessionOptions &opts) {
 
 Access RelyingParty::SessionAccessToken(const std::string &session_id) {
   if (session_id.empty()) throw OidcError("validation", "a session identifier is required");
-  auto store = impl_->Sessions();
+  SessionCache &cache = impl_->cache;
+  const std::string slot_key = cache.Slot(session_id);
   auto fresh = [](const SessionTokens &tokens, Access &out) {
     if (tokens.access_token.empty()) return false;
     if (tokens.has_expires && tokens.expires_at - NowSec() <= kSessionMargin) return false;
@@ -1927,28 +2003,32 @@ Access RelyingParty::SessionAccessToken(const std::string &session_id) {
     out.has_expires = tokens.has_expires;
     return true;
   };
+  // The session identifier is a bearer handle, so no message names it.
+  const char *kNoSession = "there is no signed-in session for this identifier";
   SessionTokens tokens;
-  if (!store->Get(session_id, tokens)) throw OidcError("validation", "there is no signed-in session " + session_id);
+  SessionTokens stored;
+  if (!cache.Load(slot_key, tokens, stored)) throw OidcError("validation", kNoSession);
   Access access;
   if (fresh(tokens, access)) return access;
   // One refresh of this session at a time, so a rotated refresh token is not
   // spent twice; a caller that waited finds the entry the first one wrote.
   // Other sessions refresh in parallel.
-  KeyedSlots<SessionSlot>::Hold slot(impl_->session_slots, session_id);
+  KeyedSlots<SessionSlot>::Hold slot(impl_->session_slots, slot_key);
   std::lock_guard<std::mutex> one(slot->refresh);
   uint64_t removals = 0;
   bool present = false;
   {
     std::lock_guard<std::mutex> lock(slot->state);
     removals = slot->removals;
-    present = store->Get(session_id, tokens);
+    present = cache.Load(slot_key, tokens, stored);
   }
-  if (!present) throw OidcError("validation", "there is no signed-in session " + session_id);
+  if (!present) throw OidcError("validation", kNoSession);
   if (fresh(tokens, access)) return access;
-  // Removes the entry this refresh read, unless a sign-out already did.
+  // Removes the entry this refresh read (compare-and-set: only that version),
+  // unless a sign-out already did.
   auto drop = [&] {
     std::lock_guard<std::mutex> lock(slot->state);
-    if (slot->removals == removals) store->Remove(session_id);
+    if (slot->removals == removals) cache.RemoveIf(slot_key, stored);
   };
   if (tokens.refresh_token.empty()) {
     drop();
@@ -1962,16 +2042,52 @@ Access RelyingParty::SessionAccessToken(const std::string &session_id) {
   Login renewed;
   try {
     renewed = Refresh(tokens.refresh_token, "", &previous);
+  } catch (const OidcError &e) {
+    if (e.oauth_error == "invalid_grant") {
+      // Another process sharing the store may have rotated this refresh token
+      // first: read once more, and take its tokens when it did.
+      SessionTokens now;
+      SessionTokens now_stored;
+      std::lock_guard<std::mutex> lock(slot->state);
+      if (slot->removals == removals && cache.Load(slot_key, now, now_stored, false) &&
+          now.generation == tokens.generation && now.refresh_token != tokens.refresh_token && fresh(now, access))
+        return access;
+    }
+    drop();
+    throw;
   } catch (...) {
     drop();
     throw;
   }
   {
-    // A sign-out while the refresh ran wins: the session stays removed.
+    // A sign-out while the refresh ran wins: the session stays removed, in
+    // this process (removals) and in any other (the compare-and-set against
+    // the version read finds nothing to replace).
     std::lock_guard<std::mutex> lock(slot->state);
-    if (slot->removals != removals)
-      throw OidcError("validation", "the session " + session_id + " was signed out while its token was refreshed");
-    store->Put(session_id, TokensOf(renewed));
+    const char *kSignedOut = "the session was signed out while its token was refreshed";
+    if (slot->removals != removals) throw OidcError("validation", kSignedOut);
+    SessionTokens next = TokensOf(renewed);
+    next.created_at = tokens.created_at;
+    next.first_seen_at = tokens.first_seen_at;
+    next.last_used_at = NowSec();
+    next.generation = tokens.generation;
+    bool written = false;
+    for (int attempt = 0; attempt < 8 && !written; attempt++) {
+      if (cache.Replace(slot_key, stored, next)) {
+        written = true;
+        break;
+      }
+      SessionTokens current;
+      if (!cache.Load(slot_key, current, stored, false)) throw OidcError("validation", kSignedOut);
+      // Signed out and signed in again meanwhile: that sign-in's tokens stay.
+      if (current.generation != tokens.generation) throw OidcError("validation", kSignedOut);
+      if (current.refresh_token != tokens.refresh_token) {
+        // Another process refreshed meanwhile and its tokens are the ones kept.
+        if (fresh(current, access)) return access;
+        break;
+      }
+      // Only lastUsedAt moved: try again against what is there now.
+    }
   }
   access.access_token = renewed.access_token;
   access.token_type = renewed.token_type;
@@ -1983,15 +2099,232 @@ Access RelyingParty::SessionAccessToken(const std::string &session_id) {
 
 void RelyingParty::RemoveSession(const std::string &session_id) {
   if (session_id.empty()) return;
-  KeyedSlots<SessionSlot>::Hold slot(impl_->session_slots, session_id);
+  // A sign-out never decrypts and never fails on a key problem: the entry is
+  // deleted by its slot, named with the last index key when the provider
+  // cannot answer now.
+  std::string slot_key;
+  try {
+    slot_key = impl_->cache.SlotForRemoval(session_id);
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "oidc: error: a sign-out could not name its session token cache entry (no index key yet): %s\n",
+                 e.what());
+    return;
+  }
+  KeyedSlots<SessionSlot>::Hold slot(impl_->session_slots, slot_key);
   std::lock_guard<std::mutex> lock(slot->state);
   slot->removals++;
-  impl_->Sessions()->Remove(session_id);
+  impl_->cache.Remove(slot_key);
 }
 
-void RelyingParty::SetSessionStore(std::shared_ptr<SessionStore> store) {
-  std::lock_guard<std::mutex> lock(impl_->mu);
-  impl_->sessions = store ? std::move(store) : std::make_shared<MemorySessionStore>();
+void RelyingParty::SetSessionStore(std::shared_ptr<SessionStore> store) { impl_->cache.SetStore(std::move(store)); }
+
+void RelyingParty::PutSession(const std::string &session_id, const SessionTokens &tokens) {
+  if (session_id.empty()) throw OidcError("validation", "a session identifier is required");
+  impl_->cache.Insert(impl_->cache.Slot(session_id), tokens);
+}
+
+void RelyingParty::SetCacheKeyProvider(std::shared_ptr<CacheKeyProvider> keys) {
+  impl_->cache.SetKeys(std::move(keys));
+}
+
+double RelyingParty::SessionAbsoluteLifetimeSec() const { return impl_->cache.AbsoluteLifetimeSec(); }
+
+std::string RelyingParty::SessionStoreKey(const std::string &session_id) const {
+  return impl_->cache.Slot(session_id);
+}
+
+void RelyingParty::IndexSessionsForSignals(bool on) { impl_->cache.SetIndex(on); }
+
+size_t RelyingParty::RemoveSessionsOf(const std::string &kind, const std::string &value) {
+  SessionRemoval pass;
+  return RemoveSessionsOf(kind, value, pass);
+}
+
+size_t RelyingParty::RemoveSessionsOf(const std::string &kind, const std::string &value,
+                                      double created_at_or_before) {
+  SessionRemoval pass;
+  pass.created_at_or_before = created_at_or_before;
+  return RemoveSessionsOf(kind, value, pass);
+}
+
+size_t RelyingParty::RemoveSessionsOf(const std::string &kind, const std::string &value_in, SessionRemoval &pass) {
+  if (kind != "sub" && kind != "sid" && kind != "email")
+    throw OidcError("config", "RemoveSessionsOf takes sub, sid or email");
+  std::string value = kind == "email" ? ToLower(value_in) : value_in;
+  if (value.empty()) return 0;
+  const double cut = pass.created_at_or_before;
+  std::string index_slot;
+  SessionTokens index_stored;
+  std::vector<std::string> slots;
+  try {
+    slots = impl_->cache.Indexed(kind, value, index_slot, index_stored);
+  } catch (...) {
+    pass.listed = false;
+    throw;
+  }
+  size_t removed = 0;
+  std::vector<std::string> gone;
+  bool unreadable = false;
+  for (const auto &slot_key : slots) {
+    KeyedSlots<SessionSlot>::Hold slot(impl_->session_slots, slot_key);
+    std::lock_guard<std::mutex> lock(slot->state);
+    // The marker captured for this entry at the first failure, on a retry
+    // past the bound; not captured: kept (a later sign-in, or one the event
+    // did not cover).
+    const std::string *marker = nullptr;
+    if (pass.only) {
+      auto captured = pass.only->find(slot_key);
+      if (captured == pass.only->end()) continue;
+      if (!captured->second.empty()) marker = &captured->second;
+    }
+    // Read, decide, and remove the version read (compare-and-set); when
+    // another write got there first, read once more and decide again.
+    bool done = false;
+    std::string last_marker;
+    for (int attempt = 0; attempt < 2 && !done; attempt++) {
+      SessionTokens entry;
+      SessionTokens stored;
+      bool loaded = false;
+      bool threw = false;
+      bool kept = false;
+      try {
+        loaded = impl_->cache.Load(slot_key, entry, stored, false, &kept);
+      } catch (const std::exception &) {
+        threw = true;
+      }
+      last_marker = stored.generation;
+      bool readable = loaded && !threw && !kept;
+      if (!loaded && !threw && !kept) {
+        // Not there (or already removed as expired or tampered).
+        gone.push_back(slot_key);
+        done = true;
+        break;
+      }
+      if (marker) {
+        // Past the bound: an entry captured at the first failure goes while
+        // it still carries the same sign-in marker, read or not; a new
+        // sign-in under that key is kept.
+        if (threw && stored.access_token.empty() && stored.generation.empty()) break;  // the store did not answer
+        if (stored.generation != *marker) {
+          done = true;
+          break;
+        }
+        if (readable && cut > 0 && entry.created_at > cut) {
+          done = true;
+          break;
+        }
+      } else if (!readable) {
+        if (kept || cut > 0) break;  // left in place; the pass fails
+        // No cut-off (the application's own call): the entry goes whatever
+        // reading it does, so a key service that is down keeps no session.
+        slot->removals++;
+        removed++;
+        pass.removed++;
+        impl_->cache.Remove(slot_key);
+        gone.push_back(slot_key);
+        done = true;
+        break;
+      } else if (cut > 0 && entry.created_at > cut) {
+        // Signed in after the cut-off: a later sign-in the event cannot be
+        // about. An unknown sign-in time (0) is covered.
+        done = true;
+        break;
+      }
+      if (impl_->cache.RemoveIf(slot_key, stored)) {
+        slot->removals++;
+        removed++;
+        pass.removed++;
+        gone.push_back(slot_key);
+        done = true;
+      }
+    }
+    if (!done) {
+      unreadable = true;
+      pass.failed[slot_key] = marker ? *marker : last_marker;
+    }
+  }
+  if (!gone.empty()) impl_->cache.Unindex(index_slot, gone);
+  if (unreadable) throw OidcError("config", "a session the event names could not be read or removed");
+  return removed;
+}
+
+size_t RelyingParty::RemoveSessionsForSignal(const std::string &event_type, const SubjectFields &subject) {
+  SessionRemoval pass;
+  return RemoveSessionsForSignal(event_type, subject, pass);
+}
+
+size_t RelyingParty::RemoveSessionsForSignal(const std::string &event_type, const SubjectFields &subject,
+                                             double created_at_or_before) {
+  SessionRemoval pass;
+  pass.created_at_or_before = created_at_or_before;
+  return RemoveSessionsForSignal(event_type, subject, pass);
+}
+
+size_t RelyingParty::RemoveSessionsForSignal(const std::string &event_type, const SubjectFields &subject,
+                                             SessionRemoval &pass) {
+  static const char *const kWholeSubject[] = {"credentialChange", "tokenClaimsChange", "sessionsRevoked",
+                                              "accountDisabled", "accountPurged", "credentialCompromise",
+                                              "identifierChanged"};
+  bool whole = false;
+  for (const char *name : kWholeSubject)
+    if (event_type == EventURI(name)) whole = true;
+  bool session = event_type == EventURI("sessionRevoked");
+  if (!whole && !session) return 0;
+  const size_t before = pass.removed;
+  if (session && !subject.idp_session.empty()) return RemoveSessionsOf("sid", subject.idp_session, pass);
+  // Every part is tried, whatever an earlier one did; the first failure is
+  // thrown once at the end, so what could be removed is removed now (and
+  // counted in pass.removed) and a redelivery finds only what is left.
+  std::exception_ptr failed;
+  auto part = [&](const std::function<void()> &fn) {
+    try {
+      fn();
+    } catch (...) {
+      if (!failed) failed = std::current_exception();
+    }
+  };
+  if (!subject.person.empty()) part([&] { RemoveSessionsOf("sub", subject.person, pass); });
+  if (!subject.email.empty()) part([&] { RemoveSessionsOf("email", subject.email, pass); });
+  if (subject.person.empty() && subject.email.empty() && !subject.idp_session.empty()) {
+    // An account-wide event that names only a session: every session of the
+    // people that session belongs to. A session there that cannot be read
+    // here has an unknown person, so the pass fails at the end, and what is
+    // left is not fully listed.
+    std::set<std::string> people;
+    part([&] {
+      std::string index_slot;
+      SessionTokens index_stored;
+      bool unreadable = false;
+      std::vector<std::string> slots;
+      try {
+        slots = impl_->cache.Indexed("sid", subject.idp_session, index_slot, index_stored);
+      } catch (...) {
+        pass.listed = false;
+        throw;
+      }
+      for (const auto &slot_key : slots) {
+        SessionTokens entry;
+        SessionTokens stored;
+        bool kept = false;
+        bool loaded = false;
+        try {
+          loaded = impl_->cache.Load(slot_key, entry, stored, false, &kept);
+        } catch (const std::exception &) {
+          unreadable = true;
+        }
+        if (loaded && !entry.subject.empty()) people.insert(entry.subject);
+        if (kept) unreadable = true;
+      }
+      if (unreadable) {
+        pass.listed = false;
+        throw OidcError("config", "a session the event names could not be read");
+      }
+    });
+    part([&] { RemoveSessionsOf("sid", subject.idp_session, pass); });
+    for (const auto &person : people) part([&] { RemoveSessionsOf("sub", person, pass); });
+  }
+  if (failed) std::rethrow_exception(failed);
+  return pass.removed - before;
 }
 
 ResourceResponse RelyingParty::ResourceRequest(const std::string &method, const std::string &url,
@@ -2172,7 +2505,8 @@ PepDecision RelyingParty::DecideSession(const std::string &session_id, const Pep
   AccessObject(access.resource_properties_json, "resource_properties_json");
   AccessObject(access.context_json, "context_json");
   SessionTokens tokens;
-  if (session_id.empty() || !impl_->Sessions()->Get(session_id, tokens))
+  SessionTokens stored;
+  if (session_id.empty() || !impl_->cache.Load(impl_->cache.Slot(session_id), tokens, stored))
     return Answer("deny", "no signed-in session");
   Login login;
   login.subject = tokens.subject;
@@ -2180,7 +2514,7 @@ PepDecision RelyingParty::DecideSession(const std::string &session_id, const Pep
   login.session_id = session_id;
   J claims = ClaimsOf(login);
   login.preferred_username = ClaimString(claims, "preferred_username");
-  login.email = ClaimString(claims, "email");
+  login.email = VerifiedEmail(claims);
   login.acr = ClaimString(claims, "acr");
   if (login.subject.empty()) login.subject = ClaimString(claims, "sub");
   return Decide(login, access, userinfo_json);

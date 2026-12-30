@@ -789,6 +789,8 @@ struct Provider {
     payload.set("iat", iya::J::integer(iat));
     payload.set("nonce", iya::J::str(row.nonce));
     payload.set("email", iya::J::str(row.email));
+    // A login hint naming "unverified" signs in with an address the provider has not verified.
+    payload.set("email_verified", iya::J::boolean(row.sub.find("unverified") == std::string::npos));
     payload.set("name", iya::J::str("Demo User"));
     payload.set("preferred_username", iya::J::str(row.sub));
     payload.set("sid", iya::J::str(row.sid));
@@ -1091,6 +1093,7 @@ struct Transmitter {
   std::map<std::string, std::string> queue;
   std::vector<std::string> acked;
   std::map<std::string, std::string> errs;
+  long long iat_offset = 0;
   int created = 0;
   std::string authorization;
   std::string verify_state;
@@ -1625,7 +1628,12 @@ char *iya_test_tx_deliver(iya_test_tx *tx, const char *event_type, const char *s
   payload.set("iss", iya::J::str(t->server.url));
   payload.set("aud", iya::J::str("my-app"));
   payload.set("jti", iya::J::str(jti));
-  payload.set("iat", iya::J::integer(static_cast<long long>(std::time(nullptr))));
+  long long iat_offset = 0;
+  {
+    std::lock_guard<std::mutex> lock(t->mu);
+    iat_offset = t->iat_offset;
+  }
+  payload.set("iat", iya::J::integer(static_cast<long long>(std::time(nullptr)) + iat_offset));
   payload.set("sub_id", iya::Parse(sub_json ? sub_json : "{}"));
   payload.set("events", events);
   iya::J header = iya::J::obj();
@@ -1672,6 +1680,12 @@ const char *iya_test_tx_ack_at(iya_test_tx *tx, int index) {
   if (index < 0 || index >= static_cast<int>(t->acked.size())) return "";
   t->hold = t->acked[static_cast<size_t>(index)];
   return t->hold.c_str();
+}
+
+void iya_test_tx_set_iat_offset(iya_test_tx *tx, long long seconds) {
+  auto *t = reinterpret_cast<Transmitter *>(tx);
+  std::lock_guard<std::mutex> lock(t->mu);
+  t->iat_offset = seconds;
 }
 
 const char *iya_test_tx_err(iya_test_tx *tx, const char *jti) {
