@@ -465,6 +465,11 @@ class SignalsReceiver {
     // (at most 10,000; the oldest dropped with a log) that every poll tries
     // again until it succeeds. Default 900 (15 minutes); 0 refuses at once.
     int removal_retry_sec = 900;
+    // The most SETs whose first failure is remembered, and the most removals
+    // on the local list (each); a SET pushed out of the first count is past
+    // its window. Each poll retries at most 100 removals from the list, or
+    // for 2 s, starting where the last poll stopped. Default 10000.
+    int removal_retry_max = 10000;
     // A removal retried from that list ends only sessions signed in at or
     // before the SET's iat (its arrival time when it has none) plus this
     // much, so a person who signed in again after the event keeps that

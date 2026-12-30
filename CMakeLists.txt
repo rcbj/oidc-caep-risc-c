@@ -287,6 +287,9 @@ if(TARGET oidc_tests)
     tc_SessionOnlyUnknownKidNotAcked
     tc_RetryEndsOnlyEarlierSignIns
     tc_OnEndThrowsAfterRemovals
+    tc_EvictedFailureIsPastWindow
+    tc_RetryBudgetPerPoll
+    tc_SignOutWithKeysDown
     tc_Lifetimes
     tc_SignalsRemoveExactly
     tc_Redaction

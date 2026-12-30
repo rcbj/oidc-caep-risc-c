@@ -17,6 +17,7 @@
 
 #include "iya/oidc.hpp"
 #include "json.hpp"
+#include "token_cache.hpp"
 
 namespace iya {
 
@@ -45,6 +46,10 @@ class SessionCache {
   void SetIndex(bool on);
 
   std::string Slot(const std::string &session_id) const;
+  // The same for a sign-out, which must not fail on a key problem: when the
+  // provider cannot give the index key now, the last one it gave is used.
+  // Throws only when there never was one.
+  std::string SlotForRemoval(const std::string &session_id) const;
   // The entry under slot, after the lifetimes are checked (an expired, a
   // tampered, a legacy plaintext entry under a key, or one whose key is gone
   // is removed and is no session). stored is what the store holds: the
@@ -88,6 +93,10 @@ class SessionCache {
   std::shared_ptr<SessionStore> store_;
   std::shared_ptr<CacheKeyProvider> app_keys_;
   Settings settings_;
+  // The last index key the provider gave (SlotForRemoval), and whose.
+  mutable std::mutex last_index_mu_;
+  mutable tokencache::SecretKey last_index_;
+  mutable const CacheKeyProvider *last_index_of_ = nullptr;
 };
 
 }  // namespace iya

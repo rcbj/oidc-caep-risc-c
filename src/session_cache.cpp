@@ -3,6 +3,8 @@
 
 #include "session_cache.hpp"
 
+#include <openssl/crypto.h>
+
 #include <algorithm>
 #include <cstdio>
 #include <map>
@@ -325,11 +327,30 @@ std::string SessionCache::SlotFor(const View &v, const std::string &ns, const st
   std::string bytes = v.keys->IndexKey();
   WipedOnExit wiped{bytes};
   if (bytes.size() != tokencache::kKeyBytes) throw OidcError("config", "the cache index key is not 32 bytes");
+  {
+    std::lock_guard<std::mutex> lock(last_index_mu_);
+    if (last_index_of_ != v.keys.get() || last_index_.size() != bytes.size() ||
+        CRYPTO_memcmp(last_index_.data(), bytes.data(), bytes.size()) != 0) {
+      last_index_ = tokencache::SecretKey(bytes);
+      last_index_of_ = v.keys.get();
+    }
+  }
   return tokencache::SlotKey(tokencache::KeyRef(bytes), ns, id);
 }
 
 std::string SessionCache::Slot(const std::string &session_id) const {
   return "s." + SlotFor(Snapshot(), kSessionNs, session_id);
+}
+
+std::string SessionCache::SlotForRemoval(const std::string &session_id) const {
+  View v = Snapshot();
+  try {
+    return "s." + SlotFor(v, kSessionNs, session_id);
+  } catch (const std::exception &) {
+    std::lock_guard<std::mutex> lock(last_index_mu_);
+    if (!v.keys || last_index_of_ != v.keys.get() || last_index_.empty()) throw;
+    return "s." + tokencache::SlotKey(tokencache::KeyRef(last_index_), kSessionNs, session_id);
+  }
 }
 
 bool SessionCache::Encode(const View &v, const std::string &ns, const std::string &slot,

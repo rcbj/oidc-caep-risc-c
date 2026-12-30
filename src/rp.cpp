@@ -2089,7 +2089,17 @@ Access RelyingParty::SessionAccessToken(const std::string &session_id) {
 
 void RelyingParty::RemoveSession(const std::string &session_id) {
   if (session_id.empty()) return;
-  std::string slot_key = impl_->cache.Slot(session_id);
+  // A sign-out never decrypts and never fails on a key problem: the entry is
+  // deleted by its slot, named with the last index key when the provider
+  // cannot answer now.
+  std::string slot_key;
+  try {
+    slot_key = impl_->cache.SlotForRemoval(session_id);
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "oidc: error: a sign-out could not name its session token cache entry (no index key yet): %s\n",
+                 e.what());
+    return;
+  }
   KeyedSlots<SessionSlot>::Hold slot(impl_->session_slots, slot_key);
   std::lock_guard<std::mutex> lock(slot->state);
   slot->removals++;

@@ -1050,6 +1050,121 @@ int OnEndThrowsAfterRemovals() {
   return 0;
 }
 
+// A receiver over a store that can be taken down, for the retry tests.
+struct DownRig {
+  Provider provider;
+  iya_test_tx *tx = iya_test_tx_start();
+  std::shared_ptr<Backing> backing = std::make_shared<Backing>();
+  std::unique_ptr<iya::RelyingParty> signer;
+  std::unique_ptr<iya::RelyingParty> watcher;
+  std::shared_ptr<FailingStore> failing;
+  std::unique_ptr<iya::SignalsReceiver> rx;
+  explicit DownRig(const std::function<void(iya::SignalsReceiver::Options &)> &tune) {
+    std::string config = provider.Config(KeysConfig());
+    signer = iya::RelyingParty::Create(config);
+    watcher = iya::RelyingParty::Create(config);
+    signer->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+    failing = std::make_shared<FailingStore>(backing, true);
+    watcher->SetSessionStore(failing);
+    signer->IndexSessionsForSignals(true);
+    iya::SignalsReceiver::Options opts;
+    opts.headers = [] { return std::map<std::string, std::string>{{"Authorization", "Bearer app-token"}}; };
+    opts.poll_interval_ms = 60000;
+    opts.relying_party = watcher.get();
+    tune(opts);
+    rx = iya::SignalsReceiver::New(
+        iya_test_tx_url(tx), [](const std::vector<std::string> &, const iya::SignalEvent &) {}, opts);
+    rx->Start();
+    for (int i = 0; i < 300 && iya_test_tx_polls(tx) < 1; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ~DownRig() {
+    rx->Stop();
+    rx.reset();
+    iya_test_tx_free(tx);
+  }
+  std::string Deliver(const std::string &sub) {
+    std::string subject = "{\"format\":\"iss_sub\",\"iss\":\"" + std::string(iya_test_tx_url(tx)) + "\",\"sub\":\"" + sub + "\"}";
+    char *jti = iya_test_tx_deliver(tx, iya::EventURI("accountDisabled"), subject.c_str(), nullptr, 0);
+    std::string out = jti;
+    iya_oidc_string_free(jti);
+    return out;
+  }
+  void Session(const std::string &id, const std::string &sub) {
+    iya::SessionTokens tokens;
+    tokens.access_token = "at";
+    tokens.token_type = "Bearer";
+    tokens.subject = sub;
+    tokens.has_expires = true;
+    tokens.expires_at = 4102444800;
+    signer->PutSession(id, tokens);
+  }
+};
+
+// With room for one first failure, a SET pushed out by another is past its
+// window when it comes back (refused and retried locally), never given a
+// fresh one; the SET that pushed it out is still redelivered.
+int EvictedFailureIsPastWindow() {
+  DownRig rig([](iya::SignalsReceiver::Options &o) { o.removal_retry_max = 1; });
+  rig.Session("E-a", "user-ea");
+  rig.Session("E-b", "user-eb");
+  rig.failing->down = true;
+  std::string a = rig.Deliver("user-ea");
+  rig.rx->PollOnce();
+  std::string b = rig.Deliver("user-eb");
+  rig.rx->PollOnce();
+  rig.rx->PollOnce();
+  if (std::string(iya_test_tx_err(rig.tx, a.c_str())).empty()) return Fail("the pushed-out SET got a fresh window");
+  if (!std::string(iya_test_tx_err(rig.tx, b.c_str())).empty()) return Fail("the SET in its window was refused");
+  rig.failing->down = false;
+  rig.rx->PollOnce();
+  if (Has(rig.backing, rig.signer->SessionStoreKey("E-a"))) return Fail("the local retry did not remove E-a");
+  return 0;
+}
+
+// Each poll retries at most 100 removals from the local list, starting
+// with the ones not tried yet.
+int RetryBudgetPerPoll() {
+  DownRig rig([](iya::SignalsReceiver::Options &o) { o.removal_retry_sec = 0; });
+  const int kMany = 150;
+  for (int i = 0; i < kMany; i++) rig.Session("B-" + std::to_string(i), "user-b" + std::to_string(i));
+  rig.failing->down = true;
+  for (int i = 0; i < kMany; i++) rig.Deliver("user-b" + std::to_string(i));
+  for (int i = 0; i < 8; i++) rig.rx->PollOnce();
+  auto left = [&] {
+    int n = 0;
+    for (int i = 0; i < kMany; i++) n += Has(rig.backing, rig.signer->SessionStoreKey("B-" + std::to_string(i)));
+    return n;
+  };
+  if (left() != kMany) return Fail("entries went while the store was down");
+  rig.failing->down = false;
+  rig.rx->PollOnce();
+  if (left() != kMany - 100) return Fail("one poll retried " + std::to_string(kMany - left()) + " removals, not 100");
+  rig.rx->PollOnce();
+  if (left() != 0) return Fail("the second poll did not retry the rest");
+  return 0;
+}
+
+// The application's own sign-out never fails on a key problem: with the key
+// service down it still deletes the entry, without decrypting it.
+int SignOutWithKeysDown() {
+  Provider provider;
+  auto rp = iya::RelyingParty::Create(provider.Config());
+  auto backing = std::make_shared<Backing>();
+  rp->SetSessionStore(std::make_shared<SharedStore>(backing, true));
+  auto keys = std::make_shared<FlakyKeys>();
+  rp->SetCacheKeyProvider(keys);
+  SignIn(*rp, "user-1", "D1");
+  std::string key = rp->SessionStoreKey("D1");
+  keys->down = true;
+  try {
+    rp->RemoveSession("D1");
+  } catch (const std::exception &e) {
+    return Fail(std::string("the sign-out failed: ") + e.what());
+  }
+  if (Has(backing, key)) return Fail("the entry stayed after the sign-out");
+  return 0;
+}
+
 // idleTimeoutSec and absoluteLifetimeSec at the read; 0 turns one off; the
 // read writes lastUsedAt back.
 int Lifetimes() {
@@ -1351,6 +1466,9 @@ int main(int argc, char **argv) {
       {"tc_SessionOnlyUnknownKidNotAcked", SessionOnlyUnknownKidNotAcked},
       {"tc_RetryEndsOnlyEarlierSignIns", RetryEndsOnlyEarlierSignIns},
       {"tc_OnEndThrowsAfterRemovals", OnEndThrowsAfterRemovals},
+      {"tc_EvictedFailureIsPastWindow", EvictedFailureIsPastWindow},
+      {"tc_RetryBudgetPerPoll", RetryBudgetPerPoll},
+      {"tc_SignOutWithKeysDown", SignOutWithKeysDown},
       {"tc_Lifetimes", Lifetimes},
       {"tc_SignalsRemoveExactly", SignalsRemoveExactly},
       {"tc_Redaction", Redaction},

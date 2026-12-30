@@ -503,9 +503,18 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
   // local_retry: removals the receiver tries again itself on every poll,
   // after the SET was refused.
   int removal_retry_sec = 900;
-  static constexpr size_t kLocalRetryMax = 10000;
+  // Both bounded by removal_retry_max (10,000). A jti that leaves
+  // first_failure to make room is remembered in evicted_failures (bounded
+  // the same way) and counts as past the bound, never as a fresh window.
+  size_t retry_max = 10000;
   std::map<std::string, double> first_failure;
   std::deque<std::string> first_failure_order;
+  std::set<std::string> evicted_failures;
+  std::deque<std::string> evicted_order;
+  // Each poll retries at most this many removals, or for this long.
+  static constexpr size_t kRetryBatch = 100;
+  static constexpr double kRetryBudgetSec = 2;
+  bool retry_budget_noted = false;
   int retry_clock_tolerance_sec = 60;
   struct LocalRetry {
     std::string event;
@@ -773,9 +782,25 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
     double now = NowSec();
     auto it = first_failure.find(jti);
     if (it == first_failure.end()) {
-      if (first_failure_order.size() >= kLocalRetryMax) {
-        first_failure.erase(first_failure_order.front());
+      // Pushed out earlier to make room: its window has ended.
+      if (evicted_failures.count(jti)) {
+        first_at = now;
+        return false;
+      }
+      if (retry_max == 0) {
+        first_at = now;
+        return false;
+      }
+      while (first_failure_order.size() >= retry_max) {
+        std::string gone = first_failure_order.front();
         first_failure_order.pop_front();
+        first_failure.erase(gone);
+        if (evicted_order.size() >= retry_max) {
+          evicted_failures.erase(evicted_order.front());
+          evicted_order.pop_front();
+        }
+        evicted_failures.insert(gone);
+        evicted_order.push_back(gone);
       }
       it = first_failure.emplace(jti, now).first;
       first_failure_order.push_back(jti);
@@ -786,6 +811,8 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
 
   void ForgetFailure(const std::string &jti) {
     std::lock_guard<std::mutex> lock(mu);
+    if (evicted_failures.erase(jti))
+      evicted_order.erase(std::remove(evicted_order.begin(), evicted_order.end(), jti), evicted_order.end());
     if (first_failure.erase(jti) == 0) return;
     first_failure_order.erase(std::remove(first_failure_order.begin(), first_failure_order.end(), jti),
                               first_failure_order.end());
@@ -793,25 +820,38 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
 
   void KeepLocally(const std::string &event, const SubjectFields &subject, double created_at_or_before) {
     std::lock_guard<std::mutex> lock(mu);
-    if (local_retry.size() >= kLocalRetryMax) {
+    if (retry_max == 0) return;
+    while (local_retry.size() >= retry_max) {
       local_retry.pop_front();
-      Note("oidc: error: the local list of session token cache removals to retry is full (10000); the oldest was "
-           "dropped");
+      Note("oidc: error: the local list of session token cache removals to retry is full (" +
+           std::to_string(retry_max) + "); the oldest was dropped");
     }
     local_retry.push_back(LocalRetry{event, subject, created_at_or_before});
   }
 
-  // Tries every removal on the local list once; those that fail stay, in
-  // order. Runs at the start of every poll, outside the lock.
+  // Tries removals from the front of the local list: at most kRetryBatch, or
+  // for kRetryBudgetSec, per poll. A removal that succeeds leaves the list;
+  // one tried and failed goes to the back, so the next poll starts with the
+  // ones not tried yet. Runs at the start of every poll, outside the lock.
   void RetryLocally() {
     if (!relying_party) return;
-    std::deque<LocalRetry> now;
+    std::vector<LocalRetry> batch;
     {
       std::lock_guard<std::mutex> lock(mu);
-      now.swap(local_retry);
+      while (!local_retry.empty() && batch.size() < kRetryBatch) {
+        batch.push_back(std::move(local_retry.front()));
+        local_retry.pop_front();
+      }
     }
-    std::deque<LocalRetry> failed;
-    for (auto &one : now) {
+    if (batch.empty()) return;
+    auto started = std::chrono::steady_clock::now();
+    std::vector<LocalRetry> failed;
+    size_t tried = 0;
+    for (; tried < batch.size(); tried++) {
+      if (tried > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count() >=
+                           kRetryBudgetSec)
+        break;
+      auto &one = batch[tried];
       try {
         relying_party->RemoveSessionsForSignal(one.event, one.subject, one.created_at_or_before);
       } catch (const std::exception &) {
@@ -819,11 +859,19 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
         failed.push_back(std::move(one));
       }
     }
-    if (failed.empty()) return;
     std::lock_guard<std::mutex> lock(mu);
-    for (auto &one : local_retry) failed.push_back(std::move(one));
-    while (failed.size() > kLocalRetryMax) failed.pop_front();
-    local_retry.swap(failed);
+    // Not tried this time: back at the front, in order.
+    for (size_t k = batch.size(); k > tried; k--) local_retry.push_front(std::move(batch[k - 1]));
+    for (auto &one : failed) local_retry.push_back(std::move(one));
+    while (local_retry.size() > retry_max) local_retry.pop_front();
+    bool budget_ran_out = tried < batch.size() || (batch.size() == kRetryBatch && local_retry.size() > failed.size());
+    if (local_retry.empty()) {
+      retry_budget_noted = false;
+    } else if (budget_ran_out && !retry_budget_noted) {
+      retry_budget_noted = true;
+      Note("oidc: error: the local removals to retry are more than one poll tries (" + std::to_string(kRetryBatch) +
+           " or 2 s); the rest wait for the next polls");
+    }
   }
 
   Outcome Handle(const std::string &jti, const std::string &token) {
@@ -1273,6 +1321,8 @@ std::unique_ptr<SignalsReceiver> SignalsReceiver::New(
   impl->remove_cached = opts.remove_cached_sessions;
   if (opts.removal_retry_sec < 0) throw OidcError("config", "removal_retry_sec must not be negative");
   impl->removal_retry_sec = opts.removal_retry_sec;
+  if (opts.removal_retry_max < 0) throw OidcError("config", "removal_retry_max must not be negative");
+  impl->retry_max = static_cast<size_t>(opts.removal_retry_max);
   if (opts.retry_clock_tolerance_sec < 0) throw OidcError("config", "retry_clock_tolerance_sec must not be negative");
   impl->retry_clock_tolerance_sec = opts.retry_clock_tolerance_sec;
   if (opts.relying_party && opts.remove_cached_sessions) opts.relying_party->IndexSessionsForSignals(true);
