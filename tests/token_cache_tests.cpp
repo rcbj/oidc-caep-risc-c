@@ -1113,6 +1113,7 @@ int EvictedFailureIsPastWindow() {
   std::string b = rig.Deliver("user-eb");
   rig.rx->PollOnce();
   rig.rx->PollOnce();
+  rig.rx->PollOnce();  // carries the refusal to the transmitter
   if (std::string(iya_test_tx_err(rig.tx, a.c_str())).empty()) return Fail("the pushed-out SET got a fresh window");
   if (!std::string(iya_test_tx_err(rig.tx, b.c_str())).empty()) return Fail("the SET in its window was refused");
   rig.failing->down = false;
