@@ -1140,7 +1140,11 @@ int OldIatIsPastWindow() {
   if (!std::string(iya_test_tx_err(rig.tx, new_set.c_str())).empty()) return Fail("a fresh SET was refused");
   rig.failing->down = false;
   rig.rx->PollOnce();
-  if (Has(rig.backing, rig.signer->SessionStoreKey("I-old"))) return Fail("the local retry did not remove I-old");
+  rig.rx->PollOnce();
+  // I-old was signed in after that SET's iat (plus the tolerance), so its
+  // local retry keeps it; the fresh SET's redelivery removes I-new.
+  if (!Has(rig.backing, rig.signer->SessionStoreKey("I-old"))) return Fail("a sign-in after the old SET went");
+  if (Has(rig.backing, rig.signer->SessionStoreKey("I-new"))) return Fail("the redelivered SET did not remove I-new");
   return 0;
 }
 
