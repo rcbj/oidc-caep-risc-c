@@ -45,31 +45,6 @@ const AlgSpec kAlgs[] = {
     {"ML-DSA-87-Ed448", "AKP", "", "verify"},
 };
 
-const EVP_MD *MDOf(const char *hash) {
-  if (!hash) return EVP_sha256();
-  if (std::strcmp(hash, "sha384") == 0) return EVP_sha384();
-  if (std::strcmp(hash, "sha512") == 0) return EVP_sha512();
-  return EVP_sha256();
-}
-
-int CurveSize(const std::string &alg) {
-  if (alg == "ES384") return 48;
-  if (alg == "ES512") return 66;
-  return 32;
-}
-
-std::string CurveName(const std::string &alg) {
-  if (alg == "ES384") return "P-384";
-  if (alg == "ES512") return "P-521";
-  return "P-256";
-}
-
-std::string OpenSSLCurve(const std::string &alg) {
-  if (alg == "ES384") return "secp384r1";
-  if (alg == "ES512") return "secp521r1";
-  return "prime256v1";
-}
-
 std::string OsslText() {
   char buf[256];
   unsigned long e = ERR_get_error();
@@ -88,52 +63,6 @@ EVP_PKEY *FromParams(const char *type, OSSL_PARAM *params) {
   }
   EVP_PKEY_CTX_free(ctx);
   return pkey;
-}
-
-bool VerifyDigest(EVP_PKEY *key, const EVP_MD *md, bool pss, const uint8_t *input, size_t len, const uint8_t *sig,
-                  size_t sig_len) {
-  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
-  if (!ctx) return false;
-  EVP_PKEY_CTX *pctx = nullptr;
-  bool ok = false;
-  if (EVP_DigestVerifyInit(ctx, &pctx, md, nullptr, key) == 1) {
-    if (pss && pctx) {
-      EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PSS_PADDING);
-      EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, RSA_PSS_SALTLEN_DIGEST);
-    }
-    if (EVP_DigestVerifyUpdate(ctx, input, len) == 1 && EVP_DigestVerifyFinal(ctx, sig, sig_len) == 1) ok = true;
-  }
-  EVP_MD_CTX_free(ctx);
-  return ok;
-}
-
-bool VerifyES(EVP_PKEY *key, const EVP_MD *md, int size, const uint8_t *input, size_t len, const uint8_t *sig,
-              size_t sig_len) {
-  if (static_cast<int>(sig_len) != size * 2) return false;
-  BIGNUM *r = BN_bin2bn(sig, size, nullptr);
-  BIGNUM *s = BN_bin2bn(sig + size, size, nullptr);
-  if (!r || !s) {
-    BN_free(r);
-    BN_free(s);
-    return false;
-  }
-  ECDSA_SIG *es = ECDSA_SIG_new();
-  if (!es || ECDSA_SIG_set0(es, r, s) != 1) {
-    BN_free(r);
-    BN_free(s);
-    ECDSA_SIG_free(es);
-    return false;
-  }
-  int der_len = i2d_ECDSA_SIG(es, nullptr);
-  if (der_len <= 0) {
-    ECDSA_SIG_free(es);
-    return false;
-  }
-  std::vector<uint8_t> der(static_cast<size_t>(der_len));
-  unsigned char *p = der.data();
-  i2d_ECDSA_SIG(es, &p);
-  ECDSA_SIG_free(es);
-  return VerifyDigest(key, md, false, input, len, der.data(), der.size());
 }
 
 }  // namespace
@@ -204,38 +133,6 @@ sigalg::Signer LoadSigner(const std::string &text, const std::string &what, std:
   } catch (const sigalg::KeyError &e) {
     throw OidcError("config", what + " cannot be used for signing: " + e.what());
   }
-}
-
-bool VerifySignature(EVP_PKEY *key, const std::string &alg, const uint8_t *input, size_t len, const uint8_t *sig,
-                     size_t sig_len) {
-  const AlgSpec *spec = LookupAlg(alg);
-  if (!spec || !key) return false;
-  if (std::strcmp(spec->mode, "pkcs1") == 0) return VerifyDigest(key, MDOf(spec->hash), false, input, len, sig, sig_len);
-  if (std::strcmp(spec->mode, "pss") == 0) return VerifyDigest(key, MDOf(spec->hash), true, input, len, sig, sig_len);
-  if (std::strcmp(spec->mode, "p1363") == 0)
-    return VerifyES(key, MDOf(spec->hash), CurveSize(alg), input, len, sig, sig_len);
-  if (std::strcmp(spec->mode, "eddsa") == 0) {
-    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
-    if (!ctx) return false;
-    bool ok = EVP_DigestVerifyInit(ctx, nullptr, nullptr, nullptr, key) == 1 &&
-              EVP_DigestVerify(ctx, sig, sig_len, input, len) == 1;
-    EVP_MD_CTX_free(ctx);
-    return ok;
-  }
-  return false;
-}
-
-bool VerifyHMAC(const std::string &secret, const std::string &alg, const uint8_t *input, size_t len, const uint8_t *sig,
-                size_t sig_len) {
-  const AlgSpec *spec = LookupAlg(alg);
-  if (!spec || std::strcmp(spec->mode, "hmac") != 0) return false;
-  unsigned char mac[EVP_MAX_MD_SIZE];
-  unsigned int maclen = 0;
-  // RFC 7518 section 3.2: the key is at least as long as the hash output.
-  if (secret.size() < static_cast<size_t>(EVP_MD_get_size(MDOf(spec->hash)))) return false;
-  if (!HMAC(MDOf(spec->hash), secret.data(), static_cast<int>(secret.size()), input, len, mac, &maclen)) return false;
-  if (maclen != sig_len) return false;
-  return CRYPTO_memcmp(mac, sig, maclen) == 0;
 }
 
 sigalg::Jwk SigalgJwk(const J &jwk) {

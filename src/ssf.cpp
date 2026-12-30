@@ -18,6 +18,7 @@
 #include <utility>
 
 #include "b64.hpp"
+#include "json_names.hpp"
 #include "crypto.hpp"
 #include "sigalg.hpp"
 #include "http.hpp"
@@ -253,6 +254,9 @@ Verified VerifyToken(const std::string &token, const std::vector<J> &keys) {
   }
   if (header.type != JType::Object || payload.type != JType::Object)
     throw OidcError("signature", "the SET's header or payload is not a JSON object");
+  if (json_names::has_duplicate(std::string(header_raw.begin(), header_raw.end())) ||
+      json_names::has_duplicate(std::string(payload_raw.begin(), payload_raw.end())))
+    throw OidcError("signature", "the SET's header or payload names a member twice");
   std::string alg = Sprint(header.find("alg"));
   std::string kty = sigalg::jws_kty(alg);
   if (kty.empty()) {

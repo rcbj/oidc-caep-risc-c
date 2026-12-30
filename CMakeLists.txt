@@ -30,6 +30,11 @@ include(CMakePackageConfigHelpers)
 # 3.5: ML-DSA, SLH-DSA and the message signature API (src/sigalg.cpp).
 find_package(OpenSSL 3.5 REQUIRED)
 find_package(Threads REQUIRED)
+# libjwt, the standard JOSE library (src/crypto_table.cpp says which algorithm
+# it carries), found through pkg-config; scripts/build-crypto-deps.sh builds it
+# where the system has no libjwt 3.8.0 or later.
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(IYA_LIBJWT REQUIRED IMPORTED_TARGET libjwt>=3.8.0)
 
 # The embedded PEP. The pin is that commit, not a branch. A failed clone fails
 # this build. Its own tests stay off: this library's suite covers the wiring.
@@ -52,6 +57,8 @@ add_library(iya_oidc
   src/jwe.cpp
   src/rp.cpp
   src/sigalg.cpp
+  src/crypto_table.cpp
+  src/jose_std.cpp
   src/signer.cpp
   src/ssf.cpp
   src/util.cpp)
@@ -65,7 +72,8 @@ target_include_directories(iya_oidc
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
          $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(iya_oidc PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+target_link_libraries(iya_oidc PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads
+  PRIVATE PkgConfig::IYA_LIBJWT)
 # The C++ headers need C++17; a consumer gets that from the target.
 target_compile_features(iya_oidc PUBLIC cxx_std_17)
 set_target_properties(iya_oidc PROPERTIES
@@ -181,6 +189,19 @@ set(IYA_SIG_VECTOR_TESTS
   TestAClientSecretShorterThanTheHashIsRefused)
 foreach(name ${IYA_SIG_VECTOR_TESTS})
   add_test(NAME ${name} COMMAND oidc_sig_vectors ${name})
+endforeach()
+# The algorithm table (src/crypto_table.cpp): a row for every algorithm, what
+# each Iya row waits for, both providers at once from a barrier, and strict
+# base64url.
+add_executable(crypto_table_tests tests/crypto_table.cpp)
+target_include_directories(crypto_table_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_definitions(crypto_table_tests PRIVATE SIG_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors"
+  OUTBOUND_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors/outbound")
+target_link_libraries(crypto_table_tests PRIVATE iya_oidc OpenSSL::Crypto Threads::Threads)
+foreach(name TestEveryAlgorithmHasOneRow TestEveryIyaRowNamesWhatItWaitsFor TestStandardAndIyaRowsRunInParallel
+        TestNonCanonicalBase64urlIsRefused TestPssSaltIsHashLength TestDuplicateMemberNameIsRefused)
+  add_test(NAME ${name} COMMAND crypto_table_tests ${name})
+  set_tests_properties(${name} PROPERTIES TIMEOUT 300)
 endforeach()
 # What the library signs (client assertions, DPoP proofs) and decrypts (JWE ID
 # Tokens and UserInfo): tests/vectors/outbound (made by iya-sts's encryption code)
