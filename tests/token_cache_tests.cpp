@@ -1122,6 +1122,28 @@ int EvictedFailureIsPastWindow() {
   return 0;
 }
 
+// A SET whose iat is more than removal_retry_sec ago is past its window on
+// its first failure, whatever is remembered: refused at once and retried
+// locally. A fresh SET failing the same way is redelivered.
+int OldIatIsPastWindow() {
+  DownRig rig([](iya::SignalsReceiver::Options &) {});
+  rig.Session("I-old", "user-io");
+  rig.Session("I-new", "user-in");
+  rig.failing->down = true;
+  iya_test_tx_set_iat_offset(rig.tx, -16 * 60);
+  std::string old_set = rig.Deliver("user-io");
+  iya_test_tx_set_iat_offset(rig.tx, 0);
+  std::string new_set = rig.Deliver("user-in");
+  rig.rx->PollOnce();
+  rig.rx->PollOnce();
+  if (std::string(iya_test_tx_err(rig.tx, old_set.c_str())).empty()) return Fail("a SET 16 minutes old got a window");
+  if (!std::string(iya_test_tx_err(rig.tx, new_set.c_str())).empty()) return Fail("a fresh SET was refused");
+  rig.failing->down = false;
+  rig.rx->PollOnce();
+  if (Has(rig.backing, rig.signer->SessionStoreKey("I-old"))) return Fail("the local retry did not remove I-old");
+  return 0;
+}
+
 // Each poll retries at most 100 removals from the local list, starting
 // with the ones not tried yet.
 int RetryBudgetPerPoll() {
@@ -1469,6 +1491,7 @@ int main(int argc, char **argv) {
       {"tc_OnEndThrowsAfterRemovals", OnEndThrowsAfterRemovals},
       {"tc_EvictedFailureIsPastWindow", EvictedFailureIsPastWindow},
       {"tc_RetryBudgetPerPoll", RetryBudgetPerPoll},
+      {"tc_OldIatIsPastWindow", OldIatIsPastWindow},
       {"tc_SignOutWithKeysDown", SignOutWithKeysDown},
       {"tc_Lifetimes", Lifetimes},
       {"tc_SignalsRemoveExactly", SignalsRemoveExactly},

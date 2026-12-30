@@ -289,6 +289,7 @@ if(TARGET oidc_tests)
     tc_OnEndThrowsAfterRemovals
     tc_EvictedFailureIsPastWindow
     tc_RetryBudgetPerPoll
+    tc_OldIatIsPastWindow
     tc_SignOutWithKeysDown
     tc_Lifetimes
     tc_SignalsRemoveExactly

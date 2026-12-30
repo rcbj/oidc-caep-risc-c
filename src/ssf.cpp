@@ -950,15 +950,20 @@ struct SignalsReceiver::Impl : std::enable_shared_from_this<Impl> {
         } catch (const std::exception &e) {
           event.cached_sessions_error = e.what();
           double first_at = arrived;
-          if (StillRedelivering(jti, first_at)) {
+          double iat = 0;
+          bool has_iat = AsFloat(payload.find("iat"), iat) && iat > 0;
+          // Past the bound by its own iat too, however it was remembered (a
+          // jti pushed out of every count gets no fresh window this way).
+          bool stale = has_iat && arrived - iat >= removal_retry_sec;
+          if (!StillRedelivering(jti, first_at)) stale = true;
+          if (!stale) {
             retry = true;
           } else {
             // Redelivered for removal_retry_sec already: refuse the SET and
             // keep trying here, so the transmitter is not asked forever.
             refuse = true;
             event.cached_sessions_retried_locally = true;
-            double issued = 0;
-            if (!AsFloat(payload.find("iat"), issued) || issued <= 0) issued = arrived;
+            double issued = has_iat ? iat : arrived;
             // The earlier of the SET's iat and when its first failed delivery
             // arrived: a later redelivery must not widen what it ends.
             if (first_at < issued) issued = first_at;
